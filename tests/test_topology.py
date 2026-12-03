@@ -94,6 +94,38 @@ def test_ligand_without_cgenff_warns_and_stays_untyped(organized_model):
     assert all(atom.topo_definition is None for atom in ligand_atoms)
 
 
+N_TERM_183 = pytest.mark.xfail(
+    strict=True,
+    reason="#183: the N-terminal correction maps every patch on PRO/GLY to "
+    "the charged PROP/GLYP",
+)
+
+
+@pytest.mark.parametrize(
+    "start, requested, applied",
+    [
+        (19, "NTER", "PROP"),  # PRO 19
+        pytest.param(19, "ACE", "ACP", marks=N_TERM_183),
+        pytest.param(19, "ACP", "ACP", marks=N_TERM_183),
+        (10, "NTER", "GLYP"),  # GLY 10
+        pytest.param(10, "ACE", "ACE", marks=N_TERM_183),
+    ],
+)
+def test_n_terminal_patch_correction(organized_model, start, requested, applied):
+    """PRO and GLY get the patch for their N-terminus that matches the request."""
+    model = organized_model("1ubq")
+    chain = model.protein[0]
+    for residue in list(chain):
+        if residue.id[1] < start:
+            chain.detach_child(residue.id)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(
+            model, prot_first_patch=requested, prot_last_patch="CTER", QUIET=True
+        )
+    assert chain.residues[0].topo_definition.patch_with == applied
+
+
 def test_discontinuous_chain_is_rejected(organized_model):
     chain = organized_model("1ubq").protein[0]
     for resseq in (30, 31, 32):
