@@ -387,6 +387,73 @@ def test_no_fitting_patch_warns_unless_quiet(quiet):
 
 @pytest.mark.xfail(
     strict=True,
+    raises=IndexError,
+    reason="#182: a chain built from the CRD has no reported_res, and "
+    "Chain.masked_seq indexes it",
+)
+def test_load_psf_crd_single_residue_chain(organized_model, tmp_path):
+    """Alanine-dipeptide-like chain: one residue capped with ACE and CT3."""
+    model = organized_model("1ubq")
+    chain = model.protein[0]
+    for residue in list(chain):
+        if residue.id[1] != 2:
+            chain.detach_child(residue.id)
+    psf_path, crd_path = str(tmp_path / "one.psf"), str(tmp_path / "one.crd")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(
+            model, prot_first_patch="ACE", prot_last_patch="CT3", QUIET=True
+        )
+        write_psf(model, psf_path)
+        write_crd(model, crd_path)
+    reloaded = reload(psf_path, crd_path)
+    assert_same_definitions(model.protein[0], reloaded.protein[0])
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ValueError,
+    reason="#164: 3PO3's BILD lines name O3T and H3T, which the patch does not define, "
+    "and filling the IC table of the inferred definition raises",
+)
+def test_loading_infers_3po3():
+    import numpy as np
+
+    from crimm.IO.PSFReader import PSFAtom
+    from crimm.Modeller.TopoLoader import ParameterLoader, ResidueTopologySet
+    from crimm.StructEntities.Atom import Atom
+    from crimm.StructEntities.Residue import Residue
+
+    generator = TopologyGenerator()
+    generator.cur_defs = ResidueTopologySet("nucleic")
+    generator.cur_param = ParameterLoader("nucleic")
+    cytosine = generator.cur_defs["CYT"]
+    patched = generator._get_patched_definition(cytosine, "3PO3", "CTER", cache={})
+    residue = Residue((" ", 1, " "), "CYT", " ")
+    residue.segid = "A"
+    psf_atom_map = {}
+    for serial, name in enumerate(patched.atom_dict, start=1):
+        residue.add(
+            Atom(name, np.zeros(3), 0.0, 1.0, " ", name, serial, element=name[0])
+        )
+        psf_atom_map["A", "1", name] = PSFAtom(
+            serial,
+            "A",
+            "1",
+            "CYT",
+            name,
+            patched[name].atom_type,
+            patched[name].charge,
+            0.0,
+        )
+    inferred = generator._infer_patched_definition(
+        residue, cytosine, "CTER", psf_atom_map, QUIET=True
+    )
+    assert inferred.patch_with == "3PO3"
+
+
+@pytest.mark.xfail(
+    strict=True,
     reason="#161: CRD-parsed DNA strands of 1BNA are organized as four Ligand chains, so "
     "load_psf_crd cannot restore DNA",
 )
