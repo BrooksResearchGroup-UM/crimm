@@ -1895,7 +1895,7 @@ class TopologyGenerator:
         prot_first_patch: str = "ACE",
         prot_last_patch: str = "CT3",
         na_first_patch: str = "5TER",
-        na_last_patch: str = "3PHO",
+        na_last_patch: str = "3TER",
         auto_correct_first_patch=True,
         build_coords=True,
         preserve_ic=True,
@@ -1916,7 +1916,8 @@ class TopologyGenerator:
             na_first_patch: the patch to be applied to the 5' terminal residue of the nucleic acid
                 Default is 5TER (5'-terminal HYDROXYL)
             na_last_patch: the patch to be applied to the 3' terminal residue of the nucleic acid
-                Default is 3PHO (3'-terminal PHOSPHATE)
+                Default is 3TER (3'-terminal hydroxyl, as in deposited structures);
+                3PHO adds a 3'-terminal phosphate
             auto_correct_first_patch: if True, automatically correct the first patch
                 of polypeptide chains. Since PRO or GLY needs special treatment when
                 patched at the N-terminus, the first patch will be corrected to PROP

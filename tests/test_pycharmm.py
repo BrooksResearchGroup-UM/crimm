@@ -191,8 +191,14 @@ def test_energy_matches_charmm_generated(fresh_charmm, tmp_path, pdb_id, last_pa
         assert from_crimm[term] == pytest.approx(generated[term], abs=1e-3), term
 
 
-def test_dna_psf_and_crd_match_charmm_generated(fresh_charmm, tmp_path):
-    """1BNA as CHARMM builds it: 5TER/3PHO strands, DEO5 then DEOX on every residue."""
+@pytest.mark.parametrize(
+    "last_patch, charge",
+    [(None, -22.0), ("3PHO", -24.0)],  # None: the default, 3TER
+)
+def test_dna_psf_and_crd_match_charmm_generated(
+    fresh_charmm, tmp_path, last_patch, charge
+):
+    """1BNA as CHARMM builds it: 5TER/3TER (or 3PHO) strands, DEO5 then DEOX."""
     import pycharmm.generate as generate
     import pycharmm.lingo as lingo
     import pycharmm.psf as psf
@@ -201,11 +207,12 @@ def test_dna_psf_and_crd_match_charmm_generated(fresh_charmm, tmp_path):
     model = OrganizedModel(parse_structure("1bna", include_solvent=False).models[0])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        TopologyGenerator().generate_model(model, QUIET=True)
+        options = {} if last_patch is None else {"na_last_patch": last_patch}
+        TopologyGenerator().generate_model(model, QUIET=True, **options)
     n_atoms = len(list(model.get_atoms()))
     load(fresh_charmm, model)  # CHARMM reads the PSF and CRD crimm writes
     assert psf.get_natom() == n_atoms
-    assert sum(psf.get_charges()) == pytest.approx(-24.0, abs=1e-4)
+    assert sum(psf.get_charges()) == pytest.approx(charge, abs=1e-4)
     from_crimm = charmm_psf(tmp_path / "from_crimm.psf")
     crimm_terms = energy_terms()
 
@@ -216,7 +223,10 @@ def test_dna_psf_and_crd_match_charmm_generated(fresh_charmm, tmp_path):
         segid = polymer_chain_to_charmm_segid(chain)
         read.sequence_string(" ".join(res.topo_definition.resname for res in chain))
         generate.new_segment(
-            seg_name=segid, first_patch="5TER", last_patch="3PHO", setup_ic=True
+            seg_name=segid,
+            first_patch="5TER",
+            last_patch=last_patch or "3TER",
+            setup_ic=True,
         )
         resids = [res.id[1] for res in chain]
         lingo.charmm_script(f"patch DEO5 {segid} {resids[0]} setup")

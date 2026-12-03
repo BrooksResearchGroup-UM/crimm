@@ -174,8 +174,8 @@ def test_ions_neutralize_charged_dna(prepared_model, capsys):
     solvator.add_ions(concentration=0.15)
     capsys.readouterr()
     counts = ion_counts(model)
-    # two strands of -12 e each
-    assert counts["SOD"] - counts["CLA"] == 24
+    # two strands of -11 e each (5TER ... 3TER)
+    assert counts["SOD"] - counts["CLA"] == 22
     assert counts["CLA"] > 0
 
 
