@@ -314,6 +314,77 @@ def test_loading_picks_acp_for_an_acetylated_proline():
     assert not any("HN" in term for term in impropers)
 
 
+def test_reloaded_capped_chain_rebuilds_hydrogens(written):
+    """Patched definitions chosen on reload get their IC tables filled."""
+    import numpy as np
+
+    from crimm.Modeller.TopoFixer import build_hydrogens_for_chain
+
+    _, psf_path, crd_path = written("1ubq")
+    chain = reload(psf_path, crd_path).protein[0]
+    n_atoms = len(list(chain.get_atoms()))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        build_hydrogens_for_chain(chain, rebuild=True)
+    coords = np.array([atom.coord for atom in chain.get_atoms()])
+    assert len(coords) == n_atoms
+    assert np.isfinite(coords).all()
+
+
+def test_loading_keeps_rejected_patch_trials_out_of_the_cache(written, organized_model):
+    """Patches tried and rejected on reload do not reach ``patched_defs``.
+
+    ``fill_ic`` walks every cached definition, and a rejected trial (ACP on MET,
+    whose IC names CD) made a later ``generate_model`` raise.
+    """
+    _, psf_path, crd_path = written("1ubq")
+    generator = TopologyGenerator()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reloaded = generator.load_psf_crd(psf_path, crd_path, QUIET=True)
+    in_use = {id(res.topo_definition) for res in reloaded.protein[0]}
+    cached = generator.res_def_dict["protein"].patched_defs.values()
+    assert all(id(definition) in in_use for definition in cached)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        generator.generate_model(organized_model("1ubq"), QUIET=True)
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_no_fitting_patch_warns_unless_quiet(quiet):
+    """A residue no patch fits keeps its definition, with a warning unless QUIET."""
+    import numpy as np
+
+    from crimm.IO.PSFReader import PSFAtom
+    from crimm.Modeller.TopoLoader import ResidueTopologySet
+    from crimm.StructEntities.Atom import Atom
+    from crimm.StructEntities.Residue import Residue
+
+    generator = TopologyGenerator()
+    generator.cur_defs = ResidueTopologySet("protein")
+    proline = generator.cur_defs["PRO"]
+    residue = Residue((" ", 1, " "), "PRO", " ")
+    residue.segid = "A"
+    psf_atom_map = {}
+    # PRO without its HA: neither the plain definition nor any patch fits
+    names = [name for name in proline.atom_dict if name != "HA"]
+    for serial, name in enumerate(names, start=1):
+        residue.add(
+            Atom(name, np.zeros(3), 0.0, 1.0, " ", name, serial, element=name[0])
+        )
+        psf_atom_map["A", "1", name] = PSFAtom(
+            serial, "A", "1", "PRO", name, proline[name].atom_type, 0.0, 0.0
+        )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        inferred = generator._infer_patched_definition(
+            residue, proline, "NTER", psf_atom_map, QUIET=quiet
+        )
+    assert inferred is proline
+    fits = [w for w in caught if "No patch combination fits" in str(w.message)]
+    assert len(fits) == (0 if quiet else 1)
+
+
 @pytest.mark.xfail(
     strict=True,
     reason="#161: CRD-parsed DNA strands of 1BNA are organized as four Ligand chains, so "

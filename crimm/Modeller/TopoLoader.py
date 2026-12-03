@@ -1389,6 +1389,9 @@ class TopologyGenerator:
         self.param_dict = {}
         self.cur_defs: ResidueTopologySet = None
         self.cur_param: ParameterLoader = None
+        # Patched definitions tried while inferring the patches of a loaded PSF,
+        # per topology set; kept out of ``patched_defs`` (see load_psf_crd).
+        self._inference_trials = {}
         if cgenff_excutable_path is not None:
             self.save_cgenff_output = cgenff_output_path is not None
             self.cgenff_loader = CGENFFTopologyLoader(
@@ -2206,7 +2209,7 @@ class TopologyGenerator:
                         else:
                             patch_loc = "MIDCHAIN"
                         res_def = self._infer_patched_definition(
-                            residue, res_def, patch_loc, psf_atom_map
+                            residue, res_def, patch_loc, psf_atom_map, QUIET=QUIET
                         )
                     self._apply_topo_def_for_loading(residue, res_def, QUIET=QUIET)
                 else:
@@ -2239,7 +2242,9 @@ class TopologyGenerator:
     # (5TER + DEO5 on the first DNA residue, 3PHO + DEOX on the last).
     _MAX_INFERRED_PATCHES = 2
 
-    def _infer_patched_definition(self, residue, res_def, patch_loc, psf_atom_map):
+    def _infer_patched_definition(
+        self, residue, res_def, patch_loc, psf_atom_map, QUIET=False
+    ):
         """Find the patches a loaded residue carries; return its patched definition.
 
         A PSF does not record which patches built it, so they are read off the
@@ -2261,6 +2266,12 @@ class TopologyGenerator:
             'NTER', 'CTER' or 'MIDCHAIN', from the residue's place in its chain
         psf_atom_map : dict
             Mapping of (segid, resid, atomname) to PSFAtom
+        QUIET : bool
+            Suppress the warning given when no candidate fits
+
+        Candidates are built in a cache of their own: only the chosen
+        definition joins ``patched_defs``, which ``fill_ic`` walks, and its IC
+        table is filled here because ``fill_ic`` ran before it existed.
         """
         segid = (getattr(residue, "segid", "") or "").strip()
         resid = str(residue.id[1]).strip()
@@ -2290,7 +2301,8 @@ class TopologyGenerator:
         best_def, best_score = res_def, n_mismatches(res_def)
         if best_score == 0:
             return res_def
-        tried_any = False
+        best_key = None
+        trials = self._inference_trials.setdefault(id(self.cur_defs), {})
 
         candidates = self._candidate_patches(res_def, present)
         for n_patches in range(1, self._MAX_INFERRED_PATCHES + 1):
@@ -2300,16 +2312,25 @@ class TopologyGenerator:
                     continue
                 definition = res_def
                 for patch in combo:
-                    definition = self._get_patched_definition(
-                        definition, patch, patch_loc
+                    key = self._patched_definition_cache_key(
+                        definition, patch, "MIDCHAIN" if patch == "DISU" else patch_loc
                     )
-                tried_any = True
+                    definition = self._get_patched_definition(
+                        definition, patch, patch_loc, cache=trials
+                    )
                 score = n_mismatches(definition)
                 if score is not None and (best_score is None or score < best_score):
-                    best_def, best_score = definition, score
+                    best_def, best_score, best_key = definition, score, key
             if best_score == 0:
                 break
-        if best_score is None and tried_any:
+        if best_key is not None:
+            patched_defs = self.cur_defs.patched_defs
+            if best_key not in patched_defs:
+                patched_defs[best_key] = best_def
+                if self.cur_param is not None:
+                    self.cur_param.res_def_fill_ic(best_def, preserve=False)
+            best_def = patched_defs[best_key]
+        if best_score is None and not QUIET:
             warnings.warn(
                 f"No patch combination fits residue {residue.resname} {resid} "
                 f"(segid {segid!r}); it keeps its unpatched definition"
@@ -2368,12 +2389,15 @@ class TopologyGenerator:
             names.append("DISU")
         return names
 
-    def _get_patched_definition(self, res_def, patch, patch_loc):
-        """Patched definition from the current topology set, built once and cached."""
+    def _get_patched_definition(self, res_def, patch, patch_loc, cache=None):
+        """Patched definition from the current topology set, built once and cached.
+
+        ``cache`` defaults to the topology set's ``patched_defs``.
+        """
         if patch == "DISU":
             patch_loc = "MIDCHAIN"
         key = self._patched_definition_cache_key(res_def, patch, patch_loc)
-        patched_defs = self.cur_defs.patched_defs
+        patched_defs = self.cur_defs.patched_defs if cache is None else cache
         if key not in patched_defs:
             patcher = ResiduePatcher()
             if patch == "DISU":
