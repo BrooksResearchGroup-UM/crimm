@@ -2246,8 +2246,10 @@ class TopologyGenerator:
         residue: a candidate is a sequence of patches whose patched definition
         has exactly the residue's atoms, and the candidate whose charges and
         atom types disagree with the PSF on the fewest atoms wins (fewer
-        patches first, then RTF order). ``res_def`` is returned unchanged when
-        it already fits, or when no candidate fits better.
+        patches first, then RTF order). A candidate whose bonds, impropers or
+        CMAP terms name an atom the residue lacks is rejected, as CHARMM would
+        reject the patch. ``res_def`` is returned unchanged when it already
+        fits, or when no candidate fits better; a warning says when none fits.
 
         Parameters
         ----------
@@ -2271,6 +2273,8 @@ class TopologyGenerator:
         def n_mismatches(definition):
             if set(definition.atom_dict) != present:
                 return None
+            if self._names_missing_atoms(definition):
+                return None
             n = 0
             for name, psf_atom in psf_atoms.items():
                 if psf_atom is None:
@@ -2286,6 +2290,7 @@ class TopologyGenerator:
         best_def, best_score = res_def, n_mismatches(res_def)
         if best_score == 0:
             return res_def
+        tried_any = False
 
         candidates = self._candidate_patches(res_def, present)
         for n_patches in range(1, self._MAX_INFERRED_PATCHES + 1):
@@ -2298,12 +2303,40 @@ class TopologyGenerator:
                     definition = self._get_patched_definition(
                         definition, patch, patch_loc
                     )
+                tried_any = True
                 score = n_mismatches(definition)
                 if score is not None and (best_score is None or score < best_score):
                     best_def, best_score = definition, score
             if best_score == 0:
                 break
+        if best_score is None and tried_any:
+            warnings.warn(
+                f"No patch combination fits residue {residue.resname} {resid} "
+                f"(segid {segid!r}); it keeps its unpatched definition"
+            )
         return best_def
+
+    @staticmethod
+    def _names_missing_atoms(definition):
+        """True if a bond, improper or CMAP term names an atom the definition lacks.
+
+        Atoms of a neighbouring residue (``+N``, ``-C``) are not checked. CHARMM
+        refuses such a patch (ACE on a proline, whose ``N CY CA HN`` improper
+        names the absent HN; ACP is the proline patch), so a candidate that
+        does it cannot be the patch that built the residue, even when its atoms,
+        charges and types tie with the right one.
+        """
+        atoms = definition.atom_dict
+        terms = []
+        bonds = definition.bonds or {}
+        for bond_list in bonds.values() if isinstance(bonds, dict) else [bonds]:
+            terms.extend(bond_list)
+        terms.extend(definition.impropers or ())
+        for pair in definition.cmap or ():
+            terms.extend(pair)
+        return any(
+            name not in atoms for term in terms for name in term if name[0] not in "+-"
+        )
 
     def _candidate_patches(self, res_def, present):
         """Names of the patches that can apply to a residue with these atoms.

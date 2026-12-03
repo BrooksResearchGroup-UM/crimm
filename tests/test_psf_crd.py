@@ -275,6 +275,45 @@ def test_loading_infers_dna_patches(shared_prepared):
                 assert inferred[atom.name].atom_type == atom.topo_definition.atom_type
 
 
+def test_loading_picks_acp_for_an_acetylated_proline():
+    """ACE and ACP give a proline the same atoms, charges and types.
+
+    Only ACP's amide improper (N CY CA CD) exists on a proline; ACE's (N CY CA HN)
+    names an atom proline does not have. A PSF from CHARMM with ACP must reload
+    as ACP, not as ACE with the improper silently dropped.
+    """
+    import numpy as np
+
+    from crimm.IO.PSFReader import PSFAtom
+    from crimm.Modeller.TopoLoader import ResidueTopologySet
+    from crimm.StructEntities.Atom import Atom
+    from crimm.StructEntities.Residue import Residue
+
+    generator = TopologyGenerator()
+    generator.cur_defs = ResidueTopologySet("protein")
+    proline = generator.cur_defs["PRO"]
+    acp = generator._get_patched_definition(proline, "ACP", "NTER")
+
+    residue = Residue((" ", 1, " "), "PRO", " ")
+    residue.segid = "A"
+    psf_atom_map = {}
+    for serial, name in enumerate(acp.atom_dict, start=1):
+        residue.add(
+            Atom(name, np.zeros(3), 0.0, 1.0, " ", name, serial, element=name[0])
+        )
+        psf_atom_map["A", "1", name] = PSFAtom(
+            serial, "A", "1", "PRO", name, acp[name].atom_type, acp[name].charge, 0.0
+        )
+
+    inferred = generator._infer_patched_definition(
+        residue, proline, "NTER", psf_atom_map
+    )
+    assert inferred.patch_with == "ACP"
+    impropers = {tuple(term) for term in inferred.impropers}
+    assert ("N", "CY", "CA", "CD") in impropers
+    assert not any("HN" in term for term in impropers)
+
+
 @pytest.mark.xfail(
     strict=True,
     reason="#161: CRD-parsed DNA strands of 1BNA are organized as four Ligand chains, so "

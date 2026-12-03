@@ -240,6 +240,50 @@ def test_dna_psf_and_crd_match_charmm_generated(
         assert crimm_terms[term] == pytest.approx(charmm_terms[term], abs=1e-3), term
 
 
+def test_crimm_reloads_a_charmm_built_acp_proline(fresh_charmm, tmp_path):
+    """A PSF CHARMM builds with ``first ACP`` on Pro19 reloads as ACP, not ACE.
+
+    ACE and ACP give proline the same atoms, charges and types; only ACP's amide
+    improper exists on a proline (#47 review). crimm does not build ACP itself, so
+    CHARMM writes the files.
+    """
+    import pycharmm.coor as coor
+    import pycharmm.generate as generate
+    import pycharmm.psf as psf
+    import pycharmm.read as read
+    import pycharmm.write as write
+
+    model = protein_model("1ubq", None)
+    sequence = [
+        res.topo_definition.resname for res in model.protein[0] if res.id[1] >= 19
+    ]
+    assert sequence[0] == "PRO"
+    load(fresh_charmm, model)  # reads the topology and parameters into CHARMM
+    psf.delete_atoms()
+    read.sequence_string(" ".join(sequence))
+    generate.new_segment(
+        seg_name="PROA", first_patch="ACP", last_patch="CTER", setup_ic=True
+    )
+    positions = coor.get_positions()
+    coor.set_positions(positions * 0 + np.arange(len(positions))[:, None] * 0.1)
+    write.psf_card(str(tmp_path / "acp.psf"))
+    write.coor_card(str(tmp_path / "acp.crd"))
+    expected = charmm_psf(tmp_path / "charmm.psf")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reloaded = TopologyGenerator().load_psf_crd(
+            str(tmp_path / "acp.psf"), str(tmp_path / "acp.crd"), QUIET=True
+        )
+    first = reloaded.protein[0].residues[0]
+    assert first.topo_definition.patch_with == "ACP"
+
+    from crimm.IO import write_psf
+
+    write_psf(reloaded, str(tmp_path / "reloaded.psf"))
+    assert_same_psf(keyed(read_psf(str(tmp_path / "reloaded.psf"))), expected)
+
+
 def test_fetch_coords_from_charmm_moves_the_model(fresh_charmm):
     import pycharmm.coor as coor
 
