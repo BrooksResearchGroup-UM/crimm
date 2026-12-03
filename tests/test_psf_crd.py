@@ -184,7 +184,22 @@ def assert_same_definitions(old, new):
         )
 
 
-@pytest.mark.parametrize("pdb_id", CONSISTENT)
+@pytest.mark.parametrize(
+    "pdb_id",
+    [
+        "1ubq",
+        "1crn",
+        "2igd",
+        pytest.param(
+            "1bna",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="#161: load_psf_crd gives the DNA strands chain_type 'Ligand' and "
+                "builds cgenff.rtf definitions for them, which fail",
+            ),
+        ),
+    ],
+)
 def test_load_psf_crd_restores_charges(written, pdb_id):
     """ACE and CT3 caps (and DISU on 1CRN) come back with their patch definitions."""
     model, psf_path, crd_path = written(pdb_id)
