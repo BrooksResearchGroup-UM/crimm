@@ -282,8 +282,9 @@ class CMap(TopoEntity, CmapTuple):
     def __repr__(self):
         dihe1, dihe2 = self
         s = f"<Cross-Term({repr(dihe1)}, {repr(dihe2)})"
-        if self.angle is not None:
-            s += f" angle={self.angle:.2f})"
+        angle = self.angle
+        if angle is not None:
+            s += f" phi={angle[0]:.2f} psi={angle[1]:.2f}"
         s += ">"
         return s
 
@@ -296,9 +297,11 @@ class CMap(TopoEntity, CmapTuple):
 
     @property
     def angle(self):
-        """return the current improper in degrees"""
-        a, b, c, d = (atom.coord for atom in self)
-        for coord in (a, b, c, d):
-            if coord is None:
-                return None
-        return 0.000
+        """(phi, psi): the angles of the two dihedrals in degrees, in (-180, 180].
+
+        None if either dihedral has an atom without coordinates.
+        """
+        phi, psi = (dihedral.angle for dihedral in self)
+        if phi is None or psi is None:
+            return None
+        return phi, psi

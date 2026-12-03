@@ -151,15 +151,16 @@ def test_dihedral_angle_is_none_when_an_atom_has_no_coordinates(element):
     assert element(*atoms).angle is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#166: CMap.angle unpacks four coordinates from its two Dihedrals and raises",
-)
-def test_cmap_repr_does_not_raise():
+def test_cmap_angle_is_phi_psi():
     coords = [(1.0, 0.0, 0.0), (0, 0, 0), (0, 0, 1.5), (0, 1.0, 1.5), (1.0, 1.0, 2.0)]
     atoms = [_stub_atom(n, c) for n, c in zip("ABCDE", coords)]
-    cmap = CMap(Dihedral(*atoms[:4]), Dihedral(*atoms[1:]))
-    repr(cmap)
+    phi, psi = Dihedral(*atoms[:4]), Dihedral(*atoms[1:])
+    cmap = CMap(phi, psi)
+    assert cmap.angle == pytest.approx((phi.angle, psi.angle))
+    assert f"phi={phi.angle:.2f} psi={psi.angle:.2f}" in repr(cmap)
+    atoms[4].coord = None
+    assert cmap.angle is None
+    assert "phi=" not in repr(cmap)
 
 
 def test_dihedral_angle_is_computed(shared_prepared):
