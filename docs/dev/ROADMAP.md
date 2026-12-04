@@ -83,6 +83,9 @@ are from reading it and from `pyflakes`.
 
 ### 1.1 Solvation can mirror the structure (Stan) — highest priority (#43)
 
+**Fixed 2026-11-25 on branch `fix/43-octa-reflection` (not yet merged), with the release
+note in `CHANGELOG.md`.**
+
 `CoordManipulator.orient_coords_octa` (`crimm/Modeller/CoordManipulator.py`) rotates with the
 raw PCA axes from `np.linalg.svd` and never checks the determinant. When the determinant is
 -1 the "rotation" is a reflection, so every chiral centre is inverted and L-amino acids
@@ -123,25 +126,24 @@ and the marker is not removed.
 
 | Where | Problem | Test | Size |
 | --- | --- | --- | --- |
-| #45 `IO/PSFWriter.py`, DNA | For 1BNA the PSF has 394 atoms per strand where the model has 383 (one atom duplicated in 11 of 12 residues), and the PSF total charge is +9 where the model's is -24. The CRD has the model's count, so the pair cannot be loaded together. Cause not yet investigated. | `test_psf_crd.py::test_dna_psf_atom_count_matches_model`, `::test_dna_psf_charge_matches_model` | M |
+| #45 `IO/PSFWriter.py`, DNA | **Fixed 2026-11-25 (also #133).** For 1BNA the PSF had 394 atoms per strand where the model has 383 (one atom duplicated in 11 of 12 residues), and the PSF total charge was +9 where the model's is -24. Cause: `ResiduePatcher` gave DEOX's `ATOM P`, listed before any `GROUP`, a group of its own while P stayed in its RESI group; patch atoms outside a `GROUP` now keep their group, as in CHARMM. | `test_psf_crd.py::test_dna_psf_atom_count_matches_model`, `::test_dna_psf_charge_matches_model` | M |
 | #46 `IO/PSFWriter.py` and `IO/CRDWriter.py` | A ligand without topology (no CGenFF) is left out of the PSF but written to the CRD (3PTB: 3416 against 3425 atoms). Decide on one behaviour for both writers. | `test_psf_crd.py::test_psf_and_crd_agree_with_untyped_ligand` | S |
-| #47 `TopologyGenerator.load_psf_crd` | Terminal patch atoms (ACE and CT3 caps) come back without a `topo_definition`, so `total_charge` of a reloaded chain is `None`. | `test_psf_crd.py::test_load_psf_crd_restores_charges` | S |
-| #48 `PolymerChain.seq` | Returns `X` for every DNA residue; `can_seq` is correct. | `test_parsing.py::test_dna_present_sequence_matches_canonical` | S |
+| #48 **Fixed 2026-11-25.** `PolymerChain.seq` | Returned `X` for every DNA residue; `can_seq` was correct. Biopython pads nucleic keys (`"DA "`); crimm now strips them. | `test_parsing.py::test_dna_present_sequence_matches_canonical` | S |
 | #112 `TopologyGenerator`, disulfides | Each disulfide cysteine gets `N-CA-CB-SG` and `C-CA-CB-SG` twice and lacks `HB1/HB2-CB-SG-SG'`; the dihedral count is unchanged, so count checks miss it. DIHE is 1.10 kcal/mol off CHARMM's on 1CRN; 3PTB has 24 duplicates. Probably the hand-written DISU path (#87, item 16). | `test_topology.py::test_no_dihedral_is_listed_twice[1crn,3ptb]`, `test_pycharmm.py` 1CRN comparisons | M |
 | #120 `IO/PSFWriter.py`, `TopologyGenerator` | Angles and dihedrals change order and direction from run to run, because they are collected in sets and `DisorderedAtom` hashes by address. The terms are the same, so CHARMM sees the same system. | `test_golden.py::test_psf_term_order_is_reproducible` | S |
-| #49 `IO/PDBString.get_pdb_str` | With default options, 4-character `TIP3` residue names shift the chain column and crimm's own `PDBParser` cannot read the output. `convert_water=True` works. | `test_pdb_io.py::test_round_trip_after_topology_default_options` | S |
+| #49 **Fixed 2026-11-25.** `IO/PDBString.get_pdb_str` | With default options, 4-character `TIP3` residue names shifted the chain column and crimm's own `PDBParser` could not read the output. Now written in columns 18-21 (CHARMM/VMD style) and read back in full by `PDBParser`. | `test_pdb_io.py::test_round_trip_after_topology_default_options` | S |
 
 ### 1.4 Other bugs
 
 | Where | Problem | Fix | Size |
 | --- | --- | --- | --- |
 | #50 `Modeller/LoopBuilder.py:659` (`ArcLoopBuilder.reconstruct_backbone`) | Undefined name `topo`; the method raises `NameError` whenever it runs. `best_backbone` and `min_clashes` in `build` are assigned and never used, so the builder looks unfinished. | Decide whether `ArcLoopBuilder` is finished or removed; if kept, pass in a topology set and add a test. | M |
-| #51 `Modeller/CoordManipulator.py:128` (`box_dim`) | `self.coords.ptp(0)`; `ndarray.ptp` was removed in NumPy 2. | `np.ptp(self.coords, axis=0)`. | S |
-| #52 `CoordManipulator.load_entity` | Builds the full N by N distance matrix to find the farthest pair. Memory is quadratic: about 20 GB at 50,000 atoms. Runs even when a PCA method is used and the result is never needed. | Farthest pair over convex-hull vertices (`scipy.spatial.ConvexHull`), computed lazily. **Done: branch `fix/52-farthest-pair`.** | S |
-| #53 `StructEntities/TopoElements.py` (`Dihedral.angle`) | Returns `0.000` for any dihedral. | Implement (this is also TODO 5 below). | S |
+| #51 `Modeller/CoordManipulator.py:128` (`box_dim`) | `self.coords.ptp(0)`; `ndarray.ptp` was removed in NumPy 2. | `np.ptp(self.coords, axis=0)`. **Done 2026-11-25.** | S |
+| #52 `CoordManipulator.load_entity` | Builds the full N by N distance matrix to find the farthest pair. Memory is quadratic: about 20 GB at 50,000 atoms. Runs even when a PCA method is used and the result is never needed. | Farthest pair over convex-hull vertices (`scipy.spatial.ConvexHull`), computed lazily. | S |
+| #53 `StructEntities/TopoElements.py` (`Dihedral.angle`) | Returns `0.000` for any dihedral. | Implement (this is also TODO 5 below). **Done: 2026-11-25, with `Improper.angle`, which had the same stub.** | S |
 | #54 `CoordManipulator`, `Solvator`, `OrganizedModel`, `Atom` | `assert` used for runtime validation; stripped under `python -O`. | Raise real exceptions. | S |
 | #55 Version strings | `pyproject.toml` 2026.2, `docs/conf.py` 2026.1a, tag 2026.2.1, no `crimm.__version__`. | Single source (see Phase 4); in the meantime align them. | S |
-| #56 `crimm/Data/residues.xml` | Tracked, not packaged, not referenced. | Delete, or package and use it. | S |
+| #56 `crimm/Data/residues.xml` | Tracked, not packaged, not referenced. | Delete, or package and use it. **Done 2026-11-25: deleted.** | S |
 | #57 `pyflakes` findings | Unused imports and variables in `Solvator.py`, `StructureUtils.py`, `PropKaAdaptors.py`, `RDKitConverter.py`, `charmm_struct_prep.py`. | Remove. **Done: 2026-10-12, and in `Solvator.py` 2026-10-14 (`2b019d3`, Stan agreed). PR #108 closes it.** The unused variables left in `LoopBuilder.py` belong to #50. | S |
 | #124 `IO/CRDWriter.py`, `IO/CRDParser.py` | A CRD written before a PSF has blank segment IDs, because `PSFWriter` assigns them to the model in place. CHARMM reads such a file, but `CRDParser` splits on whitespace and fails. Found by PR #123. No xfail test yet. | Parse the fixed columns; give the CRD writer the PSF's segment ID policy without changing the model. Then drop the PSF call in `tests/test_golden.py::normalized_crd`. | S |
 | #59 `Adaptors/RDKitConverter.py` (`RDKitHetConverter`, `heterogen_to_rdkit`) | Raises `TypeError` for a plain `Residue`, and `heterogen_to_rdkit` reads `pdbx_description`, which a residue read from a CRD file lacks. **Done 2026-10-30, PR #121**; a downstream project needs it (see the handoff). Issue #59. | Add a test with a plain `Residue` read from a CRD file; review the removed `TypeError`; then merge. | S |
@@ -207,7 +209,7 @@ milestone.
 | 2 (#61) | `IO/RTFParser.py:160` | `DELETE` parser handles only atom type | Parse all `DELETE` forms used in the bundled toppar (ATOM, BOND, ANGL, DIHE, IMPR, IC). |
 | 3 (#62) | `IO/RTFParser.py:265` | Keywords DIHE, ANGLE and PATCH are not handled | Parse them, or raise on encountering them instead of skipping silently. |
 | 4 (#63) | `Utils/StructureUtils.py:211` | DNA and RNA are not distinguished; everything is RNA | Decide from residue names (DA/DC/DG/DT against A/C/G/U) with an O2' check as fallback. |
-| 5 (#53) | `StructEntities/TopoElements.py:190` | Dihedral angle calculation not implemented | Implement; same as bug 1.4. |
+| 5 (#53) | `StructEntities/TopoElements.py:190` | Dihedral angle calculation not implemented | Implement; same as bug 1.4. **Done: 2026-11-25.** |
 | 6 (#64) | `StructEntities/TopoDefinitions.py:30` | Element guessed from the first letter of the atom name | Look the element up from the atom type's MASS entry in the RTF; fall back to the name only with a warning. |
 | 7 (#65) | `Modeller/Solvator.py:170` | Atom serial numbers above 99,999 (Stan) | PDB output: hybrid-36 or wrap with a warning. CRD/PSF: confirm the extended format is used. Add a large-system test. |
 

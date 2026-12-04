@@ -101,11 +101,6 @@ def test_solute_is_centred_and_rigid(prepared_model):
     assert np.abs(after.mean(axis=0)).max() < 3.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#43: default solvation of 1UBQ returns a mirror image: "
-    "orient_coords_octa applies a reflection",
-)
 def test_solvation_preserves_chirality(prepared_model):
     model = prepared_model("1ubq")
     protein = model.protein[0]
@@ -174,8 +169,8 @@ def test_ions_neutralize_charged_dna(prepared_model, capsys):
     solvator.add_ions(concentration=0.15)
     capsys.readouterr()
     counts = ion_counts(model)
-    # two strands of -12 e each
-    assert counts["SOD"] - counts["CLA"] == 24
+    # two strands of -11 e each (5TER ... 3TER)
+    assert counts["SOD"] - counts["CLA"] == 22
     assert counts["CLA"] > 0
 
 
