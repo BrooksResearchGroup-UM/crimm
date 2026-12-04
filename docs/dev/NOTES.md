@@ -184,9 +184,6 @@ Described as they are, not as they should be. See the best-practices guide for t
 - `CoordManipulator` had two matrix conventions: `orient_coords` built a column-vector
   4x4 matrix, the PCA variants stored a row-vector one in the same attribute. Fixed
   2026-12-03 (#44): all use `_build_op_mat` (column vectors).
-- `TopoElements.CMap.angle`, and so `repr` of a `CMap`, raises: it unpacks four coordinates
-  from its two `Dihedral`s. Nothing in crimm builds a `CMap` yet (#166).
-
 - `CGENFFTopologyLoader` writes into the current working directory when no `save_path` is
   given.
 - pyCHARMM holds one global PSF per process; the adaptor tracks what has been loaded in a
