@@ -2,6 +2,7 @@ import os
 import subprocess
 import warnings
 from copy import copy, deepcopy
+from itertools import permutations
 from typing import List, Tuple
 
 import numpy as np
@@ -242,6 +243,76 @@ def traverse_graph(cur_atom, angle_set, dihedral_set, visited_set):
         if nei_atom in visited_set:
             continue
         traverse_graph(nei_atom, angle_set, dihedral_set, visited_set)
+
+
+def _atom_order(residues) -> Tuple[dict, list]:
+    """Number the atoms of the residues in the order the PSF writer numbers them:
+    residue by residue, topology groups first, then any other atom.
+
+    Return a dict from ``id(atom)`` to position, and the atoms by position. Keyed by
+    ``id`` because hashing an atom builds its full id, which is slow.
+    (Private function)
+    """
+    order, atoms = {}, []
+    for residue in residues:
+        for group in getattr(residue, "atom_groups", None) or ():
+            for atom in group:
+                if id(atom) not in order:
+                    order[id(atom)] = len(atoms)
+                    atoms.append(atom)
+        for atom in residue.get_atoms():
+            if id(atom) not in order:
+                order[id(atom)] = len(atoms)
+                atoms.append(atom)
+    return order, atoms
+
+
+def _find_angles_and_dihedrals(seed_atom, residues) -> Tuple[list, list, list]:
+    """Find the angles and dihedrals of the bonded graph that contains ``seed_atom``.
+
+    Return ``(angles, dihedrals, atoms)``, all in a defined order: atoms are
+    numbered as the PSF writer numbers them (see ``_atom_order``), every term starts
+    from its end atom with the lower number (``a-b-c`` and ``c-b-a`` are one CHARMM
+    term, as are ``a-b-c-d`` and ``d-c-b-a``), and the terms are sorted by their
+    atom numbers. ``traverse_graph`` collects the same terms in sets, whose order
+    depends on atom hashes and so changes from run to run (#120).
+    """
+    order, atoms = _atom_order(residues)
+
+    def position(atom):
+        # An atom outside the residues gets the next number when first reached.
+        key = id(atom)
+        if key not in order:
+            order[key] = len(atoms)
+            atoms.append(atom)
+        return order[key]
+
+    angle_keys, dihedral_keys = set(), set()
+    visited = {position(seed_atom)}
+    stack = [seed_atom]
+    while stack:
+        atom_a = stack.pop()
+        pos_a = position(atom_a)
+        for atom_b in atom_a.neighbors:
+            pos_b = position(atom_b)
+            for atom_c in atom_b.neighbors:
+                if atom_c is atom_a:
+                    continue
+                pos_c = position(atom_c)
+                angle_keys.add(min((pos_a, pos_b, pos_c), (pos_c, pos_b, pos_a)))
+                for atom_d in atom_c.neighbors:
+                    if atom_d is atom_b:
+                        continue
+                    dihe = (pos_a, pos_b, pos_c, position(atom_d))
+                    dihedral_keys.add(min(dihe, dihe[::-1]))
+            if pos_b not in visited:
+                visited.add(pos_b)
+                stack.append(atom_b)
+
+    angles = [Angle(*(atoms[i] for i in key)) for key in sorted(angle_keys)]
+    dihedrals = [Dihedral(*(atoms[i] for i in key)) for key in sorted(dihedral_keys)]
+    visited_atoms = [atoms[i] for i in sorted(visited)]
+    return angles, dihedrals, visited_atoms
 
 
 def _get_improper_from_atom_names(residue: Residue, atom_names: Tuple[str]) -> Improper:
@@ -689,14 +760,13 @@ class HeterogenTopology(BaseTopology):
             if len(cur_bonds) == 0:
                 continue
             self.bonds.extend(cur_bonds)
-            visited_atoms = set()
-            angles = set()
-            dihedrals = set()
             seed_atom = self._find_seeding_atom(residue)
-            traverse_graph(seed_atom, angles, dihedrals, visited_atoms)
-            self._visited_atoms.extend(list(visited_atoms))
-            self.angles.extend(list(angles))
-            self.dihedrals.extend(list(dihedrals))
+            angles, dihedrals, visited_atoms = _find_angles_and_dihedrals(
+                seed_atom, (residue,)
+            )
+            self._visited_atoms.extend(visited_atoms)
+            self.angles.extend(angles)
+            self.dihedrals.extend(dihedrals)
             self.impropers.extend(residue_get_impropers(residue))
 
     def _find_seeding_atom(self, residue):
@@ -761,14 +831,10 @@ class ChainTopology(BaseTopology):
             raise NotImplementedError("Chain type not supported!")
 
         self.bonds = chain_trace_atom_neighbors(chain, inter_res_bond)
-        visited_atoms = set()
-        angles = set()
-        dihedrals = set()
         seed_atom = self._find_seeding_atom()
-        traverse_graph(seed_atom, angles, dihedrals, visited_atoms)
-        self._visited_atoms = list(visited_atoms)
-        self.angles = list(angles)
-        self.dihedrals = list(dihedrals)
+        self.angles, self.dihedrals, self._visited_atoms = _find_angles_and_dihedrals(
+            seed_atom, chain.residues
+        )
         self.impropers = get_impropers(chain)
 
 
@@ -1323,6 +1389,9 @@ class TopologyGenerator:
         self.param_dict = {}
         self.cur_defs: ResidueTopologySet = None
         self.cur_param: ParameterLoader = None
+        # Patched definitions tried while inferring the patches of a loaded PSF,
+        # per topology set; kept out of ``patched_defs`` (see load_psf_crd).
+        self._inference_trials = {}
         if cgenff_excutable_path is not None:
             self.save_cgenff_output = cgenff_output_path is not None
             self.cgenff_loader = CGENFFTopologyLoader(
@@ -1895,7 +1964,7 @@ class TopologyGenerator:
         prot_first_patch: str = "ACE",
         prot_last_patch: str = "CT3",
         na_first_patch: str = "5TER",
-        na_last_patch: str = "3PHO",
+        na_last_patch: str = "3TER",
         auto_correct_first_patch=True,
         build_coords=True,
         preserve_ic=True,
@@ -1916,7 +1985,8 @@ class TopologyGenerator:
             na_first_patch: the patch to be applied to the 5' terminal residue of the nucleic acid
                 Default is 5TER (5'-terminal HYDROXYL)
             na_last_patch: the patch to be applied to the 3' terminal residue of the nucleic acid
-                Default is 3PHO (3'-terminal PHOSPHATE)
+                Default is 3TER (3'-terminal hydroxyl, as in deposited structures);
+                3PHO adds a 3'-terminal phosphate
             auto_correct_first_patch: if True, automatically correct the first patch
                 of polypeptide chains. Since PRO or GLY needs special treatment when
                 patched at the N-terminus, the first patch will be corrected to PROP
@@ -2116,7 +2186,9 @@ class TopologyGenerator:
             # Apply topo_definition to each residue (loading-safe: no
             # missing atoms created, since the PSF/CRD is the ground truth)
             chain.undefined_res = []
-            for residue in chain.get_residues():
+            is_polymer = entity_type in ("protein", "nucleic")
+            residues = list(chain.get_residues())
+            for i_res, residue in enumerate(residues):
                 residue_key = (
                     (getattr(residue, "segid", "") or "").strip(),
                     str(residue.id[1]).strip(),
@@ -2129,6 +2201,16 @@ class TopologyGenerator:
                 resname = residue.resname
                 if resname in self.cur_defs:
                     res_def = self.cur_defs[resname]
+                    if is_polymer:
+                        if i_res == 0:
+                            patch_loc = "NTER"
+                        elif i_res == len(residues) - 1:
+                            patch_loc = "CTER"
+                        else:
+                            patch_loc = "MIDCHAIN"
+                        res_def = self._infer_patched_definition(
+                            residue, res_def, patch_loc, psf_atom_map, QUIET=QUIET
+                        )
                     self._apply_topo_def_for_loading(residue, res_def, QUIET=QUIET)
                 else:
                     chain.undefined_res.append(residue)
@@ -2155,6 +2237,176 @@ class TopologyGenerator:
         # Build model topology
         model.topology = ModelTopology(model)
         model.topology_loader = self
+
+    # Most patches a loaded residue can carry: a terminal patch plus one more
+    # (5TER + DEO5 on the first DNA residue, 3PHO + DEOX on the last).
+    _MAX_INFERRED_PATCHES = 2
+
+    def _infer_patched_definition(
+        self, residue, res_def, patch_loc, psf_atom_map, QUIET=False
+    ):
+        """Find the patches a loaded residue carries; return its patched definition.
+
+        A PSF does not record which patches built it, so they are read off the
+        residue: a candidate is a sequence of patches whose patched definition
+        has exactly the residue's atoms, and the candidate whose charges and
+        atom types disagree with the PSF on the fewest atoms wins (fewer
+        patches first, then RTF order). A candidate whose bonds, impropers or
+        CMAP terms name an atom the residue lacks is rejected, as CHARMM would
+        reject the patch. ``res_def`` is returned unchanged when it already
+        fits, or when no candidate fits better; a warning says when none fits.
+
+        Parameters
+        ----------
+        residue : Residue
+            Residue as parsed from the CRD
+        res_def : ResidueDefinition
+            Unpatched definition for the residue name
+        patch_loc : str
+            'NTER', 'CTER' or 'MIDCHAIN', from the residue's place in its chain
+        psf_atom_map : dict
+            Mapping of (segid, resid, atomname) to PSFAtom
+        QUIET : bool
+            Suppress the warning given when no candidate fits
+
+        Candidates are built in a cache of their own: only the chosen
+        definition joins ``patched_defs``, which ``fill_ic`` walks, and its IC
+        table is filled here because ``fill_ic`` ran before it existed.
+        """
+        segid = (getattr(residue, "segid", "") or "").strip()
+        resid = str(residue.id[1]).strip()
+        psf_atoms = {
+            atom.name: psf_atom_map.get((segid, resid, atom.name.strip()))
+            for atom in self._iter_residue_atoms_for_psf(residue)
+        }
+        present = set(psf_atoms)
+
+        def n_mismatches(definition):
+            if set(definition.atom_dict) != present:
+                return None
+            if self._names_missing_atoms(definition):
+                return None
+            n = 0
+            for name, psf_atom in psf_atoms.items():
+                if psf_atom is None:
+                    continue
+                atom_def = definition[name]
+                if (
+                    abs(atom_def.charge - psf_atom.charge) > 1e-4
+                    or atom_def.atom_type != psf_atom.atomtype.strip()
+                ):
+                    n += 1
+            return n
+
+        best_def, best_score = res_def, n_mismatches(res_def)
+        if best_score == 0:
+            return res_def
+        best_key = None
+        trials = self._inference_trials.setdefault(id(self.cur_defs), {})
+
+        candidates = self._candidate_patches(res_def, present)
+        for n_patches in range(1, self._MAX_INFERRED_PATCHES + 1):
+            for combo in permutations(candidates, n_patches):
+                # DISU is only applied to an otherwise unpatched CYS
+                if "DISU" in combo and len(combo) > 1:
+                    continue
+                definition = res_def
+                for patch in combo:
+                    key = self._patched_definition_cache_key(
+                        definition, patch, "MIDCHAIN" if patch == "DISU" else patch_loc
+                    )
+                    definition = self._get_patched_definition(
+                        definition, patch, patch_loc, cache=trials
+                    )
+                score = n_mismatches(definition)
+                if score is not None and (best_score is None or score < best_score):
+                    best_def, best_score, best_key = definition, score, key
+            if best_score == 0:
+                break
+        if best_key is not None:
+            patched_defs = self.cur_defs.patched_defs
+            if best_key not in patched_defs:
+                patched_defs[best_key] = best_def
+                if self.cur_param is not None:
+                    self.cur_param.res_def_fill_ic(best_def, preserve=False)
+            best_def = patched_defs[best_key]
+        if best_score is None and not QUIET:
+            warnings.warn(
+                f"No patch combination fits residue {residue.resname} {resid} "
+                f"(segid {segid!r}); it keeps its unpatched definition"
+            )
+        return best_def
+
+    @staticmethod
+    def _names_missing_atoms(definition):
+        """True if a bond, improper or CMAP term names an atom the definition lacks.
+
+        Atoms of a neighbouring residue (``+N``, ``-C``) are not checked. CHARMM
+        refuses such a patch (ACE on a proline, whose ``N CY CA HN`` improper
+        names the absent HN; ACP is the proline patch), so a candidate that
+        does it cannot be the patch that built the residue, even when its atoms,
+        charges and types tie with the right one.
+        """
+        atoms = definition.atom_dict
+        terms = []
+        bonds = definition.bonds or {}
+        for bond_list in bonds.values() if isinstance(bonds, dict) else [bonds]:
+            terms.extend(bond_list)
+        terms.extend(definition.impropers or ())
+        for pair in definition.cmap or ():
+            terms.extend(pair)
+        return any(
+            name not in atoms for term in terms for name in term if name[0] not in "+-"
+        )
+
+    def _candidate_patches(self, res_def, present):
+        """Names of the patches that can apply to a residue with these atoms.
+
+        A patch qualifies when every atom it defines is present and no atom it
+        deletes is. Patches between residues (atom names such as ``1SG`` or
+        ``+P``) and patches without atoms are left out; DISU, which crimm
+        applies through ``ResiduePatcher.patch_disulfide``, is added for a CYS
+        without HG1.
+        """
+        names = []
+        for patch_def in self.cur_defs.patches:
+            atoms = set(patch_def.atom_dict)
+            deleted = {
+                name for kind, name in (patch_def.delete or ()) if kind == "ATOM"
+            }
+            if not atoms and not deleted:
+                continue
+            if any(not name[0].isalpha() for name in atoms | deleted):
+                continue
+            if atoms <= present and not deleted & present:
+                names.append(patch_def.resname)
+        if (
+            res_def.resname == "CYS"
+            and "HG1" in res_def.atom_dict
+            and "HG1" not in present
+            and not res_def.is_modified
+        ):
+            names.append("DISU")
+        return names
+
+    def _get_patched_definition(self, res_def, patch, patch_loc, cache=None):
+        """Patched definition from the current topology set, built once and cached.
+
+        ``cache`` defaults to the topology set's ``patched_defs``.
+        """
+        if patch == "DISU":
+            patch_loc = "MIDCHAIN"
+        key = self._patched_definition_cache_key(res_def, patch, patch_loc)
+        patched_defs = self.cur_defs.patched_defs if cache is None else cache
+        if key not in patched_defs:
+            patcher = ResiduePatcher()
+            if patch == "DISU":
+                patched_defs[key] = patcher.patch_disulfide(res_def, res_def)
+            else:
+                patched_defs[key] = patcher.patch_residue_definition(
+                    res_def, self.cur_defs[patch], patch_loc=patch_loc
+                )
+        return patched_defs[key]
 
     @staticmethod
     def _chain_type_to_entity_type(chain_type):
@@ -2568,21 +2820,44 @@ class ResiduePatcher:
             self._remove_atom_from_groups(atom_name)
             self._remove_atom_from_cmap(self.res.cmap, atom_name)
 
+    def _apply_patch_groups(self, existing_atoms):
+        """Merge the patch's atom groups into the residue's, as CHARMM does.
+
+        Atoms inside a patch GROUP move to that group. Patch atoms listed
+        before any GROUP keep the group of the atom they modify; new ones join
+        the residue's last group (CHARMM struct.doc, PATCH rules 4 and 5).
+        """
+        ungrouped = set(getattr(self.patch, "ungrouped_atoms", ()))
+        new_groups = []
+        added_ungrouped = []
+        for group in self.patch.atom_groups:
+            if ungrouped and set(group) <= ungrouped:
+                added_ungrouped.extend(a for a in group if a not in existing_atoms)
+            else:
+                if group:
+                    new_groups.append(tuple(group))
+        regrouped = {atom_name for group in new_groups for atom_name in group}
+        res_groups = []
+        for group in self.res.atom_groups:
+            remaining = tuple(a for a in group if a not in regrouped)
+            if remaining:
+                res_groups.append(remaining)
+        if added_ungrouped:
+            if res_groups:
+                res_groups[-1] = res_groups[-1] + tuple(added_ungrouped)
+            else:
+                res_groups.append(tuple(added_ungrouped))
+        self.res.atom_groups = res_groups + new_groups
+
     def _apply_patch(self):
         """Apply the patch on the residue definition"""
         self._delete_atom_params()
+        existing_atoms = set(self.res.atom_dict)
         self.res.atom_dict.update(self.patch.atom_dict)
         for bond_type in self.res.bonds:
             self.res.bonds[bond_type].extend(self.patch.bonds[bond_type])
 
-        # Remove groups fully redefined by patch to avoid duplicates (e.g., CT3 patch)
-        patch_atoms = set(self.patch.atom_dict.keys())
-        self.res.atom_groups = [
-            group
-            for group in self.res.atom_groups
-            if not all(atom_name in patch_atoms for atom_name in group)
-        ]
-        self.res.atom_groups.extend(self.patch.atom_groups)
+        self._apply_patch_groups(existing_atoms)
         self.res.H_donors.extend(self.patch.H_donors)
         self.res.H_acceptors.extend(self.patch.H_acceptors)
         self.res.impropers.extend(self.patch.impropers)

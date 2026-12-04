@@ -50,7 +50,7 @@ EXPECTED = {
             ("D", "Solvent", 43),
         ],
         "n_atoms": 566,
-        "polymer_charge": {"A": -12, "B": -12},
+        "polymer_charge": {"A": -11, "B": -11},  # 5TER ... 3TER
     },
 }
 ALL_IDS = sorted(EXPECTED)
