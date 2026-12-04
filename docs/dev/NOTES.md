@@ -68,13 +68,13 @@ code.
 ## Packaging and release
 
 - Build backend is setuptools via `pyproject.toml`. Versioning is calendar-based.
-- **The version is written in several places and they disagree**: `pyproject.toml` says
-  `2026.2`, `docs/conf.py` says `2026.1a`, the newest git tag is `2026.2.1`. There is no
-  `crimm.__version__`.
+- **The version is written in two places**: `pyproject.toml` and `docs/conf.py`, aligned at
+  `2026.2.1` on 2026-11-25 (#55) and checked by `tests/test_version.py`.
+  `crimm.__version__` reads the installed package's metadata. A single source comes with #89.
 - The classifier is still `Development Status :: 2 - Pre-Alpha`.
 - `README.md` says Python 3.9 or newer; `env.yaml` asks for 3.10 or newer.
-- Data files ship through `MANIFEST.in`. `crimm/Data/residues.xml` is tracked in git but is
-  not in `MANIFEST.in`, and no Python file refers to it.
+- Data files ship through `MANIFEST.in`. The unused `crimm/Data/residues.xml` was deleted on
+  2026-11-25 (#56).
 - `tests` is excluded from the built package.
 
 ## Dependencies
@@ -91,8 +91,8 @@ code.
 only an extra. The two import chains and the fix are written up in `import-fix.md` at the
 repo root and scheduled in the roadmap (Phase 1).
 
-There is no upper bound on numpy, and at least one call (`ndarray.ptp`) no longer exists in
-NumPy 2.
+There is no upper bound on numpy. The one call that NumPy 2 removed (`ndarray.ptp`, in
+`CoordManipulator.box_dim`) was replaced on 2026-11-25 (#51).
 
 ## Tests and CI
 
@@ -183,7 +183,8 @@ Described as they are, not as they should be. See the best-practices guide for t
   atoms moves the structure's too.
 - `CoordManipulator` has two matrix conventions. `orient_coords` builds a column-vector
   4x4 matrix; the PCA variants store a row-vector one in the same attribute.
-- `TopoElements.Dihedral.angle` is a stub that returns `0.000`.
+- `TopoElements.CMap.angle`, and so `repr` of a `CMap`, raises: it unpacks four coordinates
+  from its two `Dihedral`s. Nothing in crimm builds a `CMap` yet (#166).
 - `CGENFFTopologyLoader` writes into the current working directory when no `save_path` is
   given.
 - pyCHARMM holds one global PSF per process; the adaptor tracks what has been loaded in a
