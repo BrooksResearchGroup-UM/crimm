@@ -1,0 +1,35 @@
+# A pull request that changes crimm/ adds a changelog fragment to changelog.d/, or carries
+# the label no-changelog (#187). A workflow of its own, so that adding or removing a label
+# re-runs only this check and not the test matrix in ci.yml.
+name: Changelog
+
+on:
+  pull_request:
+    branches: ["master"]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changelog-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The base...head diff needs the merge base, so fetch the whole history.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fragment or label
+        env:
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python .github/scripts/check_changelog.py "$BASE_SHA" "$HEAD_SHA"
