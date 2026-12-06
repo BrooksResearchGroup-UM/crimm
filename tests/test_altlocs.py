@@ -175,6 +175,7 @@ def test_disulfide_records_follow_the_location_kept(keep):
     n_disulf = len(model.connect_atoms["disulf"])
     resolve_altlocs(model, altloc=keep)
     assert len(model.connect_atoms["disulf"]) == n_disulf
+    assert len(model.connect_dict["disulf"]) == n_disulf
     sg = cys3["SG"]
     assert sg.get_altloc() == keep
     pairs = [p for p in model.connect_atoms["disulf"] if any(a is sg for a in p)]
@@ -198,6 +199,11 @@ def test_record_naming_a_discarded_location_is_dropped_with_a_warning():
     assert len(model.connect_atoms["disulf"]) == n_disulf - 1
     sg = cys3["SG"]
     assert not any(a is sg for pair in model.connect_atoms["disulf"] for a in pair)
+    # The record goes too: the pyCHARMM adaptor builds DISU patches from records
+    # (#191 review).
+    records = model.connect_dict["disulf"]
+    assert len(records) == n_disulf - 1
+    assert not any(info["resseq"] == 3 for record in records for info in record)
 
 
 def test_connections_survive_when_records_no_longer_match():

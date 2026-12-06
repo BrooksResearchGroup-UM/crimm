@@ -167,3 +167,19 @@ def test_topology_refuses_a_point_mutation_until_resolved():
         TopologyGenerator().generate(chain, QUIET=True)
     assert chain[22].resname == "SER"
     assert chain[22].topo_definition is not None
+
+
+@pytest.mark.parametrize(
+    "altloc, kept, letter", [("first", "PRO", "P"), ("B", "SER", "S")]
+)
+def test_resolve_with_heterogeneity_in_the_sequence_record(altloc, kept, letter):
+    """mmCIF lists both names at a heterogeneous position in reported_res, while
+    can_seq has one letter per position (#191 review)."""
+    chain = _with_point_mutation()
+    chain.reported_res = sorted(chain.reported_res + [(22, "SER")])
+    assert len(chain.reported_res) == len(chain.can_seq) + 1
+    resolve_altlocs(chain, altloc=altloc)
+    assert [name for pos, name in chain.reported_res if pos == 22] == [kept]
+    assert len(chain.reported_res) == len(chain.can_seq) == len(CRN_SEQ)
+    assert str(chain.can_seq)[21] == letter
+    assert chain.missing_res == []

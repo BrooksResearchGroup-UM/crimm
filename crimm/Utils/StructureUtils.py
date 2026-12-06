@@ -732,32 +732,34 @@ def _keep_residue_alternative(wrapper, label):
 
 def _report_kept_residue(chain, resseq, resname):
     """Make the chain's sequence record name ``resname`` at ``resseq``, so that
-    ``missing_res`` does not list a discarded alternative as missing. Entries
-    for the other names at that position are dropped (with their ``can_seq``
-    letters); the first one is renamed if ``resname`` is not reported there."""
+    ``missing_res`` does not list a discarded alternative as missing.
+
+    ``reported_res`` may list several names at one position (sequence
+    heterogeneity) while ``can_seq`` has one letter per position, so the letters
+    are aligned by position, not by entry. Entries for other names at
+    ``resseq`` are dropped; if ``resname`` is not among them, the first is renamed.
+    """
     reported = getattr(chain, "reported_res", None)
     if not reported:
         return
-    can_seq = getattr(chain, "can_seq", None)
-    letters = list(str(can_seq)) if can_seq is not None else None
-    if letters is not None and len(letters) != len(reported):
-        letters = None
     seq_name = "HIS" if resname in ("HSD", "HSE", "HSP") else resname
     placed = (resseq, seq_name) in reported
-    new_reported, new_letters = [], []
-    for k, (pos, name) in enumerate(reported):
-        letter = letters[k] if letters is not None else None
+    new_reported = []
+    for pos, name in reported:
         if pos == resseq and name != seq_name:
             if placed:
                 continue
             name = seq_name
-            letter = chain.letter_3to1_dict.get(seq_name, "X")
             placed = True
         new_reported.append((pos, name))
-        new_letters.append(letter)
+    can_seq = getattr(chain, "can_seq", None)
+    positions = list(dict.fromkeys(pos for pos, _ in reported))
     chain.reported_res = new_reported
-    if letters is not None:
-        chain.can_seq = Seq("".join(new_letters))
+    if can_seq is None or len(can_seq) != len(positions) or resseq not in positions:
+        return
+    letters = list(str(can_seq))
+    letters[positions.index(resseq)] = chain.letter_3to1_dict.get(seq_name, "X")
+    chain.can_seq = Seq("".join(letters))
 
 
 def _keep_atom_locations(residue, label, replaced, wanted=None):
@@ -901,23 +903,63 @@ def _move_connections(entity, replaced, QUIET):
     """Point the matched connections of the models above ``entity`` at the atoms
     kept. Matches are updated in place rather than rebuilt from ``connect_dict``:
     records no longer match atoms that were renamed since parsing (e.g. ions by
-    ``OrganizedModel``)."""
+    ``OrganizedModel``). The records of dropped connections are removed from
+    ``connect_dict`` too, since some consumers (the pyCHARMM adaptor's DISU
+    patches) read the records."""
     for model in _models_of(entity):
         lost = {}
         for kind, pairs in getattr(model, "connect_atoms", {}).items():
-            kept = []
+            kept, dropped = [], []
             for pair in pairs:
                 moved = []
                 for atom in pair:
                     old, new = replaced.get(id(atom), (atom, atom))
                     moved.append(new if old is atom else atom)
                 if any(a is None for a in moved):
-                    lost[kind] = lost.get(kind, 0) + 1
+                    dropped.append(pair)
                 else:
                     kept.append(tuple(moved))
             pairs[:] = kept
+            if dropped:
+                lost[kind] = len(dropped)
+                _drop_connect_records(model, kind, dropped)
         if lost and not QUIET:
             warnings.warn(
                 "Connections to a discarded alternate location were dropped from "
                 f"model {model.id}: {lost}"
             )
+
+
+def _record_names(record_atom, atom):
+    """True if one atom entry of a connect record names ``atom``."""
+    residue = atom.parent
+    chain = residue.parent if residue is not None else None
+    if chain is None:
+        return False
+    altloc = record_atom.get("altloc")
+    return (
+        record_atom.get("chain") == chain.id
+        and record_atom.get("resseq") == residue.id[1]
+        and record_atom.get("atom_id") == atom.get_id()
+        and (not altloc or not altloc.strip() or altloc == atom.get_altloc())
+    )
+
+
+def _drop_connect_records(model, kind, dropped_pairs):
+    """Remove from ``model.connect_dict[kind]`` the records of ``dropped_pairs``.
+    The list is replaced, not edited, because ``OrganizedModel`` shares the
+    parsed model's lists."""
+    records = getattr(model, "connect_dict", {}).get(kind)
+    if not records:
+        return
+    keep = []
+    for record in records:
+        a, b = record[0], record[1]
+        if any(
+            (_record_names(a, x) and _record_names(b, y))
+            or (_record_names(a, y) and _record_names(b, x))
+            for x, y in dropped_pairs
+        ):
+            continue
+        keep.append(record)
+    model.connect_dict[kind] = keep
