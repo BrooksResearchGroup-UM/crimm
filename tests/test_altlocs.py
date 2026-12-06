@@ -102,13 +102,25 @@ def test_resolve_occupancy_tie_goes_to_the_earlier_label():
 
 def test_resolve_explicit_label_falls_back_and_warns():
     model = make_organized_model("2igd")
-    met1 = model.protein[0][1]
+    met1, lys15 = model.protein[0][1], model.protein[0][15]
+    # Lys15's five disordered atoms are deposited with location A only.
+    assert {tuple(a.child_dict) for a in lys15 if a.is_disordered() == 2} == {("A",)}
     met1["CE"].disordered_remove("B")  # CE now has location A only
-    with pytest.warns(UserWarning, match="1 atom"):
+    with pytest.warns(UserWarning, match="6 atom"):
         counts = resolve_altlocs(model, altloc="B")
-    assert counts["fallback"] == 1
+    assert counts["fallback"] == 6
     assert met1["CE"].get_altloc() == "A"
     assert {met1[n].get_altloc() for n in ("CB", "CG", "SD")} == {"B"}
+    assert _labels(lys15) == {"A"}
+
+
+def test_resolve_counts_a_label_missing_from_a_whole_residue():
+    """A label that no atom of the residue has is still a fallback (#191 review)."""
+    model = make_organized_model("2igd")
+    with pytest.warns(UserWarning, match="37 atom"):
+        counts = resolve_altlocs(model, altloc="C")
+    assert counts == {"residues": 0, "atoms": 37, "fallback": 37}
+    assert get_altloc_entities(model) == []
 
 
 @pytest.mark.parametrize("bad", ["AB", "", " ", 1, None])
@@ -186,3 +198,22 @@ def test_record_naming_a_discarded_location_is_dropped_with_a_warning():
     assert len(model.connect_atoms["disulf"]) == n_disulf - 1
     sg = cys3["SG"]
     assert not any(a is sg for pair in model.connect_atoms["disulf"] for a in pair)
+
+
+def test_connections_survive_when_records_no_longer_match():
+    """Matches are moved, not rebuilt from connect_dict: a residue renamed since
+    parsing (as OrganizedModel renames ions) keeps its connections (#191 review)."""
+    model, cys3 = _crambin_with_disordered_sg()
+    model["A"][40].resname = "CYX"  # the record still says CYS 40
+    n_disulf = len(model.connect_atoms["disulf"])
+    resolve_altlocs(model, altloc="B")
+    assert len(model.connect_atoms["disulf"]) == n_disulf
+    sg = cys3["SG"]
+    assert any(a is sg for pair in model.connect_atoms["disulf"] for a in pair)
+
+
+def test_resolve_refuses_a_detached_disordered_residue():
+    from crimm.StructEntities.Residue import DisorderedResidue
+
+    with pytest.raises(ValueError, match="in no chain"):
+        resolve_altlocs(DisorderedResidue((" ", 5, " ")))

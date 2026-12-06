@@ -760,26 +760,44 @@ def _report_kept_residue(chain, resseq, resname):
         chain.can_seq = Seq("".join(new_letters))
 
 
-def _keep_atom_locations(residue, label):
+def _keep_atom_locations(residue, label, replaced, wanted=None):
     """Replace each DisorderedAtom of ``residue`` by its location ``label`` (or its
-    first label if it has no such location). Return (atoms resolved, fallbacks)."""
+    first label if it has no such location). Record in ``replaced`` what became of
+    the wrapper and each location. Return (atoms resolved, atoms lacking ``wanted``,
+    the label the caller asked for, which defaults to ``label``)."""
+    wanted = wanted or label
     n_atoms = n_fallback = 0
     for i, atom in enumerate(residue.child_list):
         if not isinstance(atom, _BioDisorderedAtom):
             continue
-        if label in atom.child_dict:
-            keep = atom.child_dict[label]
-        else:
-            keep = atom.child_dict[min(atom.child_dict)]
+        if wanted not in atom.child_dict:
             n_fallback += 1
+        keep = atom.child_dict.get(label)
+        if keep is None:
+            keep = atom.child_dict[min(atom.child_dict)]
         residue.child_list[i] = keep
         residue.child_dict[atom.get_id()] = keep
         keep.set_parent(residue)
+        replaced[id(atom)] = (atom, keep)
+        for child in atom.child_dict.values():
+            replaced[id(child)] = (child, keep if child is keep else None)
         n_atoms += 1
     for atom in residue.child_list:
         atom.disordered_flag = 0
     residue.disordered = 0
     return n_atoms, n_fallback
+
+
+def _discard_alternatives(wrapper, keep, replaced):
+    """Record the atoms of the alternatives of ``wrapper`` other than ``keep`` as
+    discarded in ``replaced``."""
+    for child in wrapper.child_dict.values():
+        if child is keep:
+            continue
+        for atom in child.child_list:
+            replaced[id(atom)] = (atom, None)
+            for loc in getattr(atom, "child_dict", {}).values():
+                replaced[id(loc)] = (loc, None)
 
 
 def _models_of(entity):
@@ -803,7 +821,9 @@ def resolve_altlocs(entity, altloc="first", QUIET=False):
     Parameters
     ----------
     entity : Structure, Model, Chain or Residue
-        The entity to resolve; an ``OrganizedModel`` works too.
+        The entity to resolve; an ``OrganizedModel`` works too. A
+        ``DisorderedResidue`` must be in a chain: it is replaced in that chain by
+        the alternative kept.
     altloc : str, default "first"
         Which location to keep, chosen per residue so that the atoms of one
         residue come from the same conformer:
@@ -817,22 +837,22 @@ def resolve_altlocs(entity, altloc="first", QUIET=False):
         At a position with alternative residue names, the residue that holds the
         chosen label is kept and the others are discarded.
     QUIET : bool, default False
-        If True, do not warn about fallbacks or dropped connection records.
+        If True, do not warn about fallbacks or dropped connections.
 
     Returns
     -------
     dict
         Counts: ``"residues"`` (positions where alternative residue names were
         reduced to one), ``"atoms"`` (atoms reduced to one location) and
-        ``"fallback"`` (atoms or residues that lacked the chosen label and kept
-        their first one).
+        ``"fallback"`` (atoms or residues that lacked the requested label and kept
+        another one).
 
     Notes
     -----
-    The atoms kept retain their deposited ``altloc`` label and occupancy. Connection
-    records (``Model.connect_dict``: disulfide and covalent bonds) are matched
-    again to the atoms kept; a record that named a discarded location is dropped
-    with a warning.
+    The atoms kept retain their deposited ``altloc`` label and occupancy. The
+    matched connections of the models above ``entity`` (``Model.connect_atoms``:
+    disulfide, covalent and metal bonds) are moved to the atoms kept; a connection
+    to a discarded location or alternative residue is dropped with a warning.
     """
     if not isinstance(altloc, str) or not (
         altloc in _ALTLOC_STRATEGIES or (len(altloc) == 1 and altloc.strip())
@@ -840,50 +860,64 @@ def resolve_altlocs(entity, altloc="first", QUIET=False):
         raise ValueError(
             f"altloc must be 'first', 'occupancy' or a one-character label; got {altloc!r}"
         )
+    if isinstance(entity, _BioDisorderedResidue) and entity.parent is None:
+        raise ValueError(
+            "This DisorderedResidue is in no chain, so it cannot be replaced by the "
+            "alternative kept; resolve the chain that holds it."
+        )
+    explicit = None if altloc in _ALTLOC_STRATEGIES else altloc
     counts = {"residues": 0, "atoms": 0, "fallback": 0}
+    replaced = {}
     for res in _residues_of(entity):
         if isinstance(res, _BioDisorderedResidue):
             occupancy = _label_occupancy(res.child_dict.values())
             label = _pick_label(occupancy, altloc)
-            if altloc not in _ALTLOC_STRATEGIES and label != altloc:
+            if explicit and label != explicit:
                 counts["fallback"] += 1
-            res = _keep_residue_alternative(res, label)
+            wrapper = res
+            res = _keep_residue_alternative(wrapper, label)
+            _discard_alternatives(wrapper, res, replaced)
             counts["residues"] += 1
+            wanted = None  # a missing label is counted once, for the residue
         else:
             if not any(isinstance(a, _BioDisorderedAtom) for a in res.child_list):
                 continue
             label = _pick_label(_label_occupancy([res]), altloc)
-        n_atoms, n_fallback = _keep_atom_locations(res, label)
+            wanted = explicit
+        n_atoms, n_fallback = _keep_atom_locations(res, label, replaced, wanted)
         counts["atoms"] += n_atoms
         counts["fallback"] += n_fallback
-    if counts["residues"] or counts["atoms"]:
-        _rematch_connections(entity, QUIET)
+    if replaced:
+        _move_connections(entity, replaced, QUIET)
     if counts["fallback"] and not QUIET:
         warnings.warn(
             f"{counts['fallback']} atom(s) or residue(s) had no location {altloc!r}"
-            " and kept their first label instead."
+            " and kept another label instead."
         )
     return counts
 
 
-def _rematch_connections(entity, QUIET):
-    """Match the connection records of the models above ``entity`` to the atoms
-    now in the structure; the old matches may point at discarded locations."""
+def _move_connections(entity, replaced, QUIET):
+    """Point the matched connections of the models above ``entity`` at the atoms
+    kept. Matches are updated in place rather than rebuilt from ``connect_dict``:
+    records no longer match atoms that were renamed since parsing (e.g. ions by
+    ``OrganizedModel``)."""
     for model in _models_of(entity):
-        if not getattr(model, "connect_dict", None):
-            continue
-        before = {k: len(v) for k, v in model.connect_atoms.items()}
-        # The parser already warned about records it could not match.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            model.set_connect(model.connect_dict)
-        lost = {
-            k: n - len(model.connect_atoms.get(k, []))
-            for k, n in before.items()
-            if n > len(model.connect_atoms.get(k, []))
-        }
+        lost = {}
+        for kind, pairs in getattr(model, "connect_atoms", {}).items():
+            kept = []
+            for pair in pairs:
+                moved = []
+                for atom in pair:
+                    old, new = replaced.get(id(atom), (atom, atom))
+                    moved.append(new if old is atom else atom)
+                if any(a is None for a in moved):
+                    lost[kind] = lost.get(kind, 0) + 1
+                else:
+                    kept.append(tuple(moved))
+            pairs[:] = kept
         if lost and not QUIET:
             warnings.warn(
-                f"Connection records that named a discarded alternate location were "
-                f"dropped from model {model.id}: {lost}"
+                "Connections to a discarded alternate location were dropped from "
+                f"model {model.id}: {lost}"
             )
