@@ -22,6 +22,14 @@ the fragments into `CHANGELOG.md` and deletes them.
 - An entry without an issue: `+<short-slug>.<type>.md`, for example `+test-extra.added.md`.
 - `tests/test_changelog_fragments.py` rejects any other name.
 
+## When a fragment is needed
+
+The `changelog` check (`.github/workflows/changelog.yml`) fails a pull request that changes
+anything under `crimm/` and adds no fragment here. If users will not notice the change (an
+internal refactor, a comment or docstring wording), add the label `no-changelog` instead;
+the check re-runs when the label is added. Pull requests that change only tests, docs or CI
+need neither.
+
 ## Content
 
 One entry in Markdown, written for users: what changed and what they should do, not how the
