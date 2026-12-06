@@ -57,9 +57,12 @@ from crimm.Fetchers import fetch_rcsb
 from crimm.Modeller import TopologyGenerator
 from crimm.Modeller.Solvator import Solvator
 from crimm.IO import write_psf, write_crd
+from crimm.Utils.StructureUtils import resolve_altlocs
 
 # Fetch and prepare structure
 model = fetch_rcsb('1LSA', organize=True)
+# Keep one location per atom (altloc A); topology refuses alternate locations
+resolve_altlocs(model, altloc='first')
 topo_gen = TopologyGenerator()
 for chain in model.protein:
     topo_gen.generate(chain)

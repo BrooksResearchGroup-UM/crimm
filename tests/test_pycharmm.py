@@ -24,7 +24,7 @@ from conftest import parse_structure
 from crimm.IO import read_psf, write_crd
 from crimm.Modeller import TopologyGenerator
 from crimm.StructEntities.OrganizedModel import OrganizedModel
-from crimm.Utils.StructureUtils import polymer_chain_to_charmm_segid
+from crimm.Utils.StructureUtils import polymer_chain_to_charmm_segid, resolve_altlocs
 
 pytestmark = pytest.mark.pycharmm
 
@@ -69,6 +69,7 @@ def protein_model(pdb_id, last_patch):
     options = {} if last_patch is None else {"prot_last_patch": last_patch}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
+        resolve_altlocs(model)
         TopologyGenerator().generate_model(model, QUIET=True, **options)
     return model
 

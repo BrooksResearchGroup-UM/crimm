@@ -36,8 +36,9 @@ class OrganizedModel(Model):
     """The OrganizedModel class represents a model in a structure with a specific
     organization of chains. It is derived from the Model class and is used in the
     Structure class to organize chains into categories. Require network access to
-    fetch binding affinity and drugbank information. Alt locs will be removed and only
-    the selected alt loc atom in disordered residues will be kept in the model.
+    fetch binding affinity and drugbank information. Alternate locations are kept as
+    parsed; settle them with ``crimm.Utils.StructureUtils.resolve_altlocs`` before
+    generating topology, which refuses atoms with more than one location.
     The following chain types are supported:
     - protein: Polypeptide(L)
     - rna: Polyribonucleotide

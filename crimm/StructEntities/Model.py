@@ -127,11 +127,15 @@ class Model(_Model):
                 continue
             atom = residue[atom_id]
             if altloc:
-                if atom.is_disordered() and altloc in atom.child_dict:
+                if atom.is_disordered() == 2 and altloc in atom.child_dict:
                     # If altloc is specified and the atom is disordered, select the correct altloc
                     # Note: some altloc might not exist for a single model.
                     # E.g. 2GRZ's altloc B reflects a completely different model (model 1 is A and model 2 is B)
                     atom = atom.child_dict[altloc]
+                elif atom.is_disordered() != 2 and atom.get_altloc() == altloc:
+                    # One location only, the one named: deposited that way, or
+                    # left by resolve_altlocs (#153)
+                    pass
                 else:
                     warnings.warn(
                         f"Altloc {altloc} not found for atom {atom_id} in "

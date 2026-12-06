@@ -12,8 +12,14 @@ import pytest
 from conftest import parse_structure
 
 from crimm.IO.StructureBuilder import StructureBuilder
+from crimm.Modeller import TopologyGenerator
 from crimm.StructEntities.Residue import DisorderedResidue
-from crimm.Utils.StructureUtils import merge_chains, renumber_by_sequence
+from crimm.Utils.StructureUtils import (
+    get_altloc_entities,
+    merge_chains,
+    renumber_by_sequence,
+    resolve_altlocs,
+)
 
 CRN_SEQ = "TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN"
 
@@ -127,3 +133,37 @@ def test_setting_an_id_in_use_warns_like_a_plain_residue(new_id):
     else:
         with pytest.warns(Warning, match="already used"):
             disordered.id = new_id
+
+
+# Settling the alternatives before topology (#153)
+
+
+@pytest.mark.parametrize("altloc, kept", [("first", "PRO"), ("B", "SER")])
+def test_resolve_altlocs_keeps_one_residue(altloc, kept):
+    chain = _with_point_mutation()
+    counts = resolve_altlocs(chain, altloc=altloc)
+    assert counts == {"residues": 1, "atoms": 0, "fallback": 0}
+    res = chain[22]
+    assert not isinstance(res, DisorderedResidue)
+    assert res.resname == kept
+    assert res.parent is chain
+    assert [r for r in chain.child_list if r.id == (" ", 22, " ")] == [res]
+    assert get_altloc_entities(chain) == []
+    assert all(atom.is_disordered() == 0 for atom in res)
+    # The sequence record names the residue kept, so nothing is reported missing.
+    assert dict(chain.reported_res)[22] == kept
+    assert str(chain.can_seq)[21] == {"PRO": "P", "SER": "S"}[kept]
+    assert len(chain.reported_res) == len(chain.can_seq) == len(CRN_SEQ)
+    assert chain.missing_res == []
+
+
+def test_topology_refuses_a_point_mutation_until_resolved():
+    chain = _with_point_mutation()
+    with pytest.raises(ValueError, match=r"1 position\(s\) with alternative residues"):
+        TopologyGenerator().generate(chain, QUIET=True)
+    resolve_altlocs(chain, altloc="B")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate(chain, QUIET=True)
+    assert chain[22].resname == "SER"
+    assert chain[22].topo_definition is not None
