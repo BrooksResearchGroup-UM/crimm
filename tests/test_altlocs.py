@@ -138,12 +138,12 @@ def test_resolve_a_single_chain_or_residue():
     assert get_altloc_entities(model) == []
 
 
-def _make_disordered(residue, atom, shift=0.5):
-    """Give ``atom`` a second location B, ``shift`` angstrom along x."""
+def _make_disordered(residue, atom, shift=0.5, labels=("A", "B"), occ=(0.5, 0.5)):
+    """Give ``atom`` a second location, ``shift`` angstrom along x."""
     alt = atom.copy()
     alt.coord = atom.coord + [shift, 0.0, 0.0]
-    atom.altloc, alt.altloc = "A", "B"
-    atom.occupancy = alt.occupancy = 0.5
+    atom.altloc, alt.altloc = labels
+    atom.occupancy, alt.occupancy = occ
     wrapper = DisorderedAtom(atom.get_id())
     wrapper.set_parent(residue)
     i = next(i for i, a in enumerate(residue.child_list) if a is atom)
@@ -223,3 +223,29 @@ def test_resolve_refuses_a_detached_disordered_residue():
 
     with pytest.raises(ValueError, match="in no chain"):
         resolve_altlocs(DisorderedResidue((" ", 5, " ")))
+
+
+def test_occupancy_counts_a_blank_location_of_a_disordered_atom():
+    """An atom deposited without a label and with label B: the blank location
+    is a location like any other (#191 review)."""
+    residue = parse_structure("1crn").models[0]["A"][13]
+    wrapper = _make_disordered(
+        residue, residue["CB"], labels=(" ", "B"), occ=(0.7, 0.3)
+    )
+    blank = wrapper.child_dict[" "]
+    resolve_altlocs(residue, altloc="occupancy")
+    assert residue["CB"] is blank
+
+
+def test_dropping_a_record_leaves_other_models_alone():
+    """Models of one structure share connect_dict (StructureBuilder.set_connect);
+    resolving one model must not edit the other's records (#191 review)."""
+    from crimm.StructEntities.Model import Model
+
+    model, _ = _crambin_with_disordered_sg(record_altloc="A")
+    other = Model(1)
+    other.connect_dict = model.connect_dict
+    n_records = len(other.connect_dict["disulf"])
+    _quiet(resolve_altlocs, model, altloc="B")
+    assert len(model.connect_dict["disulf"]) == n_records - 1
+    assert len(other.connect_dict["disulf"]) == n_records

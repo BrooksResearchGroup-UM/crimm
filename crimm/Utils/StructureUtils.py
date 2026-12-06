@@ -687,13 +687,20 @@ def get_altloc_entities(entity):
 
 
 def _label_occupancy(residues):
-    """{altloc label: summed occupancy} over the atoms of ``residues``."""
+    """{altloc label: summed occupancy} over the atoms of ``residues``. A blank
+    label counts when it is one location of a DisorderedAtom (an atom deposited
+    with and without a label); ordinary atoms without a label do not."""
     occupancy = {}
     for res in residues:
-        for atom in res.get_unpacked_list():
-            label = atom.get_altloc()
-            if label and label.strip():
-                occupancy[label] = occupancy.get(label, 0.0) + (atom.occupancy or 0.0)
+        for atom in res.child_list:
+            disordered = isinstance(atom, _BioDisorderedAtom)
+            locations = atom.child_dict.values() if disordered else (atom,)
+            for location in locations:
+                label = location.get_altloc()
+                if label and (label.strip() or disordered):
+                    occupancy[label] = occupancy.get(label, 0.0) + (
+                        location.occupancy or 0.0
+                    )
     return occupancy
 
 
@@ -937,9 +944,14 @@ def _record_names(record_atom, atom):
     if chain is None:
         return False
     altloc = record_atom.get("altloc")
+    resseq = record_atom.get("resseq")
+    if resseq is None:  # heterogens are recorded by name, without a number
+        same_residue = str(record_atom.get("resname")) == residue.resname
+    else:
+        same_residue = resseq == residue.id[1]
     return (
         record_atom.get("chain") == chain.id
-        and record_atom.get("resseq") == residue.id[1]
+        and same_residue
         and record_atom.get("atom_id") == atom.get_id()
         and (not altloc or not altloc.strip() or altloc == atom.get_altloc())
     )
@@ -947,8 +959,8 @@ def _record_names(record_atom, atom):
 
 def _drop_connect_records(model, kind, dropped_pairs):
     """Remove from ``model.connect_dict[kind]`` the records of ``dropped_pairs``.
-    The list is replaced, not edited, because ``OrganizedModel`` shares the
-    parsed model's lists."""
+    The dict and the list are replaced, not edited: models of one structure share
+    the dict, and an ``OrganizedModel`` shares the parsed model's lists."""
     records = getattr(model, "connect_dict", {}).get(kind)
     if not records:
         return
@@ -962,4 +974,6 @@ def _drop_connect_records(model, kind, dropped_pairs):
         ):
             continue
         keep.append(record)
+    # StructureBuilder gives every model of a structure the same dict
+    model.connect_dict = dict(model.connect_dict)
     model.connect_dict[kind] = keep
