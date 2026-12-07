@@ -1,0 +1,118 @@
+"""Sequence heterogeneity is parsed into a DisorderedResidue (#189, #190).
+
+Crambin at 0.54 Å (1EJG) has two residue names at two positions: Pro22/Ser22 and
+Leu25/Ile25. At 22 the backbone N is listed once, with a blank altloc, in the Pro
+residue; it belongs to both alternatives. At 25 every atom has a label (A for Leu,
+B and C for Ile).
+"""
+
+import warnings
+
+import pytest
+from conftest import DATA_DIR, parse_structure
+
+from crimm.IO import PDBParser
+from crimm.IO.StructureBuilder import StructureBuilder
+from crimm.Modeller import TopologyGenerator
+from crimm.StructEntities.OrganizedModel import OrganizedModel
+from crimm.StructEntities.Residue import DisorderedResidue
+from crimm.Utils.StructureUtils import get_altloc_entities, resolve_altlocs
+
+
+def _parse(fmt):
+    if fmt == "cif":
+        return parse_structure("1ejg")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return PDBParser(QUIET=True).get_structure(str(DATA_DIR / "1ejg.pdb"))
+
+
+def _labels(atom):
+    if atom.is_disordered() == 2:
+        return "".join(sorted(atom.child_dict))
+    return atom.get_altloc()
+
+
+def _heavy(residue):
+    return {a.get_id(): _labels(a) for a in residue if a.element != "H"}
+
+
+@pytest.fixture(params=["cif", "pdb"])
+def chain(request):
+    return _parse(request.param).models[0].child_list[0]
+
+
+def test_heterogeneous_positions_become_disordered_residues(chain):
+    assert chain.chain_type == "Polypeptide(L)"
+    assert len(chain) == 46
+    assert [r.id[1] for r in chain.child_list] == list(range(1, 47))
+    for resseq, names in ((22, {"PRO", "SER"}), (25, {"LEU", "ILE"})):
+        res = chain[resseq]
+        assert isinstance(res, DisorderedResidue)
+        assert set(res.child_dict) == names
+    assert chain.missing_res == []
+
+
+def test_alternatives_hold_their_own_atoms(chain):
+    pro, ser = chain[22].child_dict["PRO"], chain[22].child_dict["SER"]
+    assert _heavy(pro) == {
+        "N": " ", "CA": "A", "C": "A", "O": "A", "CB": "A", "CG": "A", "CD": "A"
+    }  # fmt: skip
+    assert _heavy(ser) == {
+        "N": " ", "CA": "BC", "C": "BC", "O": "BC", "CB": "BC", "OG": "BC"
+    }  # fmt: skip
+    # Before #189 the mmCIF parser merged both into one PRO that held an OG.
+    assert "OG" not in pro
+    leu, ile = chain[25].child_dict["LEU"], chain[25].child_dict["ILE"]
+    assert set(_heavy(leu).values()) == {"A"}
+    assert set(_heavy(ile).values()) == {"BC"}
+
+
+def test_blank_altloc_atom_is_shared_by_every_alternative(chain):
+    """The file lists Pro22/Ser22's N once; the Ser alternative gets a copy."""
+    pro, ser = chain[22].child_dict["PRO"], chain[22].child_dict["SER"]
+    assert ser["N"] is not pro["N"]
+    assert ser["N"].parent is ser
+    assert (ser["N"].coord == pro["N"].coord).all()
+    assert ser.child_list[0].get_id() == "N"  # in the donor's order
+
+
+def test_altloc_a_alternative_is_selected(chain):
+    """All alternatives share the wrapper's id; selection goes by first label."""
+    assert chain[22].resname == "PRO"
+    assert chain[25].resname == "LEU"
+
+
+@pytest.mark.parametrize(
+    "altloc, at22, at25", [("first", "PRO", "LEU"), ("B", "SER", "ILE")]
+)
+def test_resolve_then_topology(altloc, at22, at25):
+    model = OrganizedModel(parse_structure("1ejg").models[0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        counts = resolve_altlocs(model, altloc=altloc)
+        assert counts["residues"] == 2
+        assert get_altloc_entities(model) == []
+        TopologyGenerator().generate_model(model, QUIET=True)
+    chain = model.protein[0]
+    assert (chain[22].resname, chain[25].resname) == (at22, at25)
+    assert chain[22].topo_definition is not None
+    assert chain[22]["N"].get_altloc() == " "  # the shared N, not a rebuilt one
+    assert chain.missing_res == []
+
+
+def test_duplicate_id_in_a_plain_chain_makes_a_disordered_residue():
+    """PDB chains are plain Chains while they are parsed (#190)."""
+    from crimm.StructEntities.Atom import Atom
+    from crimm.StructEntities.Chain import Chain
+    from crimm.StructEntities.Residue import Residue
+
+    builder = StructureBuilder()
+    chain = Chain("A")
+    for resname, altloc in (("PRO", "A"), ("SER", "B")):
+        res = Residue((" ", 22, " "), resname, " ")
+        res.add(Atom("CA", [0.0, 0.0, 0.0], 0.0, 0.5, altloc, " CA ", 1, "C"))
+        builder.add_residue(res, chain)
+    (res,) = chain.child_list
+    assert isinstance(res, DisorderedResidue)
+    assert set(res.child_dict) == {"PRO", "SER"}

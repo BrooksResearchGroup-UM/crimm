@@ -286,7 +286,7 @@ class MMCIFParser:
         structure_dict : {
             model_dict[model_id] : {
                 chain_dict[chain_id] : {
-                    res_dict[resseq] : {
+                    res_dict[(resseq, resname)] : {
                         "resname": str,
                         "res_id": Tuple[hetflag: str, resseq: int, icode: str],
                         "atom_list": List[atoms: Atom]
@@ -328,10 +328,14 @@ class MMCIFParser:
                     last_auth_seq = auth_seq_id
                 resseq = het_chain_resseq
 
-            if resseq not in res_dict:
-                res_dict[resseq] = self._create_residue_dict_entry(atom_entry, resseq)
+            # Keyed by name too: at a position with sequence heterogeneity
+            # (two residue names, e.g. 1EJG Pro22/Ser22) each name is its own
+            # residue, so that StructureBuilder makes a DisorderedResidue (#189).
+            res_key = (resseq, str(atom_entry.label_comp_id))
+            if res_key not in res_dict:
+                res_dict[res_key] = self._create_residue_dict_entry(atom_entry, resseq)
             atom = self.create_atom_from_namedtuple(atom_entry)
-            res_dict[resseq]["atom_list"].append(atom)
+            res_dict[res_key]["atom_list"].append(atom)
 
         return model_dict
 

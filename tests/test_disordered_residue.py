@@ -183,3 +183,11 @@ def test_resolve_with_heterogeneity_in_the_sequence_record(altloc, kept, letter)
     assert len(chain.reported_res) == len(chain.can_seq) == len(CRN_SEQ)
     assert str(chain.can_seq)[21] == letter
     assert chain.missing_res == []
+
+
+def test_reset_selects_the_altloc_a_alternative():
+    """The alternatives share the wrapper's id, so selection by id picked the one
+    added last (Ser, altloc B); it now goes by the first altloc label (#189)."""
+    chain = _with_point_mutation()
+    assert chain[22].resname == "PRO"
+    assert chain[22].selected_child is chain[22].child_dict["PRO"]
