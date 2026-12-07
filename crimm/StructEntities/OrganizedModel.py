@@ -1,5 +1,5 @@
 import warnings
-from copy import copy
+from copy import deepcopy
 
 import pandas as pd
 import requests
@@ -127,7 +127,9 @@ class OrganizedModel(Model):
             )
         super().__init__(model.id)
         self.pdbx_description = pdbx_description
-        self.connect_dict = copy(model.connect_dict)
+        # deep: organize() rewrites chain ids in the records, and the parsed
+        # model (and every other model of the structure) shares them (#192)
+        self.connect_dict = deepcopy(model.connect_dict)
         ## keep original model's connect atoms for looking up covalent bonds
         ## for glycosylation
         self._ref_connect_atoms = model.connect_atoms
@@ -405,6 +407,12 @@ class OrganizedModel(Model):
 
     def organize(self, model: Model, identify_ligands=False):
         """Organize the chains in the model into categories."""
+        # The atoms matched to connect records are carried over, not matched
+        # again: heterogens move to new chains with new residue ids and (ions)
+        # new names, so the records no longer locate them (#192).
+        matched_pairs = {
+            kind: list(pairs) for kind, pairs in model.connect_atoms.items()
+        }
         undecided_heterogens = []
         all_chains = []
         solvent_entry = {"Solvent": []}
@@ -454,7 +462,17 @@ class OrganizedModel(Model):
         chain_id_map = {k: temp_id_map[v] for k, v in chain_id_map.items()}
         # update the connected atoms in the model level bonds (e.g. disulfide bonds)
         self._update_connect_dict_chain_id(chain_id_map)
-        self.set_connect(self.connect_dict)
+        self.connect_atoms = {
+            kind: [pair for pair in pairs if all(self._holds(a) for a in pair)]
+            for kind, pairs in matched_pairs.items()
+        }
+
+    def _holds(self, atom):
+        """Whether the atom is in this model."""
+        entity = atom
+        while entity is not None and entity.level != "M":
+            entity = entity.parent
+        return entity is self
 
     def _update_connect_dict_chain_id(self, id_map: dict):
         """Update the chain ID in the connect_dict."""
