@@ -87,12 +87,15 @@ def make_organized_model(pdb_id):
 
 
 def make_prepared_model(pdb_id):
-    """Fresh ``OrganizedModel`` with CHARMM topology generated (no CGenFF)."""
+    """Fresh ``OrganizedModel`` with CHARMM topology generated (no CGenFF).
+    Alternate locations are resolved to the first label first, as topology needs."""
     from crimm.Modeller import TopologyGenerator
+    from crimm.Utils.StructureUtils import resolve_altlocs
 
     model = make_organized_model(pdb_id)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
+        resolve_altlocs(model)
         TopologyGenerator().generate_model(model, QUIET=True)
     return model
 

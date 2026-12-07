@@ -8,6 +8,9 @@ from Bio.Data.PDBData import (
     protein_letters_1to3,
     protein_letters_3to1_extended,
 )
+from Bio.PDB.Atom import DisorderedAtom as _BioDisorderedAtom
+from Bio.PDB.Residue import DisorderedResidue as _BioDisorderedResidue
+from Bio.Seq import Seq
 
 from crimm.Data.components_dict import nucleic_letters_1to3
 from crimm.StructEntities.Chain import PolymerChain
@@ -639,3 +642,338 @@ def _substitute_residue(res, new_resname):
     het, resseq, icode = res.id
     if het.startswith("H_"):
         res.id = (" ", resseq, icode)
+
+
+# Alternate locations (#153). Topology generation needs one location per atom, so the
+# user settles them first with ``resolve_altlocs``; ``TopologyGenerator`` refuses an
+# entity that still has any (``get_altloc_entities``).
+
+_ALTLOC_STRATEGIES = ("first", "occupancy")
+
+
+def _residues_of(entity):
+    """Residues under a Structure, Model, Chain or Residue, alternative-name
+    wrappers (``DisorderedResidue``) included as such."""
+    level = entity.level
+    if level == "R":
+        return [entity]
+    if level == "C":
+        return list(entity.child_list)
+    if level == "M":
+        return [res for chain in entity for res in chain.child_list]
+    if level == "S":
+        return [res for model in entity for chain in model for res in chain.child_list]
+    raise TypeError(
+        "Expected a Structure, Model, Chain or Residue; "
+        f"got {type(entity).__name__} (level {level!r})"
+    )
+
+
+def get_altloc_entities(entity):
+    """Return the entities under ``entity`` that still hold alternate locations.
+
+    The list contains each ``DisorderedResidue`` (one position with alternative
+    residue names, e.g. a point mutation) and each ``DisorderedAtom`` (one atom
+    with alternate positions) in a residue that is not itself disordered. An empty
+    list means every atom has exactly one location.
+    """
+    found = []
+    for res in _residues_of(entity):
+        if isinstance(res, _BioDisorderedResidue):
+            found.append(res)
+            continue
+        found.extend(a for a in res.child_list if isinstance(a, _BioDisorderedAtom))
+    return found
+
+
+def _label_occupancy(residues):
+    """{altloc label: summed occupancy} over the atoms of ``residues``. A blank
+    label counts when it is one location of a DisorderedAtom (an atom deposited
+    with and without a label); ordinary atoms without a label do not."""
+    occupancy = {}
+    for res in residues:
+        for atom in res.child_list:
+            disordered = isinstance(atom, _BioDisorderedAtom)
+            locations = atom.child_dict.values() if disordered else (atom,)
+            for location in locations:
+                label = location.get_altloc()
+                if label and (label.strip() or disordered):
+                    occupancy[label] = occupancy.get(label, 0.0) + (
+                        location.occupancy or 0.0
+                    )
+    return occupancy
+
+
+def _pick_label(occupancy, altloc):
+    if not occupancy:
+        return None
+    if altloc == "first":
+        return min(occupancy)
+    if altloc == "occupancy":
+        # max() keeps the first of equal values, so ties go to the earlier label
+        return max(sorted(occupancy), key=occupancy.__getitem__)
+    return altloc if altloc in occupancy else min(occupancy)
+
+
+def _keep_residue_alternative(wrapper, label):
+    """Replace a DisorderedResidue in its chain with the alternative holding
+    ``label`` (the one with the most occupancy for it). Return the residue kept."""
+    children = list(wrapper.child_dict.values())
+    holding = [c for c in children if label in _label_occupancy([c])]
+    if holding:
+        keep = max(holding, key=lambda c: _label_occupancy([c])[label])
+    else:
+        keep = wrapper.selected_child
+    chain = wrapper.parent
+    if chain is not None:
+        # by identity: Entity.__eq__ compares ids, which the alternatives share
+        i = next(i for i, r in enumerate(chain.child_list) if r is wrapper)
+        chain.child_list[i] = keep
+        chain.child_dict[wrapper.id] = keep
+        keep.set_parent(chain)
+        _report_kept_residue(chain, wrapper.id[1], keep.resname)
+    else:
+        keep.detach_parent()
+    return keep
+
+
+def _report_kept_residue(chain, resseq, resname):
+    """Make the chain's sequence record name ``resname`` at ``resseq``, so that
+    ``missing_res`` does not list a discarded alternative as missing.
+
+    ``reported_res`` may list several names at one position (sequence
+    heterogeneity) while ``can_seq`` has one letter per position, so the letters
+    are aligned by position, not by entry. Entries for other names at
+    ``resseq`` are dropped; if ``resname`` is not among them, the first is renamed.
+    """
+    reported = getattr(chain, "reported_res", None)
+    if not reported:
+        return
+    seq_name = "HIS" if resname in ("HSD", "HSE", "HSP") else resname
+    placed = (resseq, seq_name) in reported
+    new_reported = []
+    for pos, name in reported:
+        if pos == resseq and name != seq_name:
+            if placed:
+                continue
+            name = seq_name
+            placed = True
+        new_reported.append((pos, name))
+    can_seq = getattr(chain, "can_seq", None)
+    positions = list(dict.fromkeys(pos for pos, _ in reported))
+    chain.reported_res = new_reported
+    if can_seq is None or len(can_seq) != len(positions) or resseq not in positions:
+        return
+    letters = list(str(can_seq))
+    letters[positions.index(resseq)] = chain.letter_3to1_dict.get(seq_name, "X")
+    chain.can_seq = Seq("".join(letters))
+
+
+def _keep_atom_locations(residue, label, replaced, wanted=None):
+    """Replace each DisorderedAtom of ``residue`` by its location ``label`` (or its
+    first label if it has no such location). Record in ``replaced`` what became of
+    the wrapper and each location. Return (atoms resolved, atoms lacking ``wanted``,
+    the label the caller asked for, which defaults to ``label``)."""
+    wanted = wanted or label
+    n_atoms = n_fallback = 0
+    for i, atom in enumerate(residue.child_list):
+        if not isinstance(atom, _BioDisorderedAtom):
+            continue
+        if wanted not in atom.child_dict:
+            n_fallback += 1
+        keep = atom.child_dict.get(label)
+        if keep is None:
+            keep = atom.child_dict[min(atom.child_dict)]
+        residue.child_list[i] = keep
+        residue.child_dict[atom.get_id()] = keep
+        keep.set_parent(residue)
+        replaced[id(atom)] = (atom, keep)
+        for child in atom.child_dict.values():
+            replaced[id(child)] = (child, keep if child is keep else None)
+        n_atoms += 1
+    for atom in residue.child_list:
+        atom.disordered_flag = 0
+    residue.disordered = 0
+    return n_atoms, n_fallback
+
+
+def _discard_alternatives(wrapper, keep, replaced):
+    """Record the atoms of the alternatives of ``wrapper`` other than ``keep`` as
+    discarded in ``replaced``."""
+    for child in wrapper.child_dict.values():
+        if child is keep:
+            continue
+        for atom in child.child_list:
+            replaced[id(atom)] = (atom, None)
+            for loc in getattr(atom, "child_dict", {}).values():
+                replaced[id(loc)] = (loc, None)
+
+
+def _models_of(entity):
+    if entity.level == "S":
+        return list(entity)
+    node = entity
+    while node is not None and node.level != "M":
+        node = node.parent
+    return [] if node is None else [node]
+
+
+def resolve_altlocs(entity, altloc="first", QUIET=False):
+    """Keep one location for every atom and one residue at every position.
+
+    Crystal structures record alternate locations: atoms with several positions
+    (``DisorderedAtom``) and positions with several residue names, such as a point
+    mutation (``DisorderedResidue``). CHARMM topology needs exactly one of each, so
+    ``TopologyGenerator`` refuses an entity that still has them; call this first.
+    The entity is modified in place.
+
+    Parameters
+    ----------
+    entity : Structure, Model, Chain or Residue
+        The entity to resolve; an ``OrganizedModel`` works too. A
+        ``DisorderedResidue`` must be in a chain: it is replaced in that chain by
+        the alternative kept.
+    altloc : str, default "first"
+        Which location to keep, chosen per residue so that the atoms of one
+        residue come from the same conformer:
+
+        - ``"first"``: the first label in alphabetical order (usually ``"A"``);
+        - ``"occupancy"``: the label with the largest summed occupancy over the
+          residue's atoms (ties go to the earlier label);
+        - a label such as ``"B"``: that label wherever it exists; a residue or atom
+          without it keeps its first label.
+
+        At a position with alternative residue names, the residue that holds the
+        chosen label is kept and the others are discarded.
+    QUIET : bool, default False
+        If True, do not warn about fallbacks or dropped connections.
+
+    Returns
+    -------
+    dict
+        Counts: ``"residues"`` (positions where alternative residue names were
+        reduced to one), ``"atoms"`` (atoms reduced to one location) and
+        ``"fallback"`` (atoms or residues that lacked the requested label and kept
+        another one).
+
+    Notes
+    -----
+    The atoms kept retain their deposited ``altloc`` label and occupancy. The
+    matched connections of the models above ``entity`` (``Model.connect_atoms``:
+    disulfide, covalent and metal bonds) are moved to the atoms kept; a connection
+    to a discarded location or alternative residue is dropped with a warning.
+    """
+    if not isinstance(altloc, str) or not (
+        altloc in _ALTLOC_STRATEGIES or (len(altloc) == 1 and altloc.strip())
+    ):
+        raise ValueError(
+            f"altloc must be 'first', 'occupancy' or a one-character label; got {altloc!r}"
+        )
+    if isinstance(entity, _BioDisorderedResidue) and entity.parent is None:
+        raise ValueError(
+            "This DisorderedResidue is in no chain, so it cannot be replaced by the "
+            "alternative kept; resolve the chain that holds it."
+        )
+    explicit = None if altloc in _ALTLOC_STRATEGIES else altloc
+    counts = {"residues": 0, "atoms": 0, "fallback": 0}
+    replaced = {}
+    for res in _residues_of(entity):
+        if isinstance(res, _BioDisorderedResidue):
+            occupancy = _label_occupancy(res.child_dict.values())
+            label = _pick_label(occupancy, altloc)
+            if explicit and label != explicit:
+                counts["fallback"] += 1
+            wrapper = res
+            res = _keep_residue_alternative(wrapper, label)
+            _discard_alternatives(wrapper, res, replaced)
+            counts["residues"] += 1
+            wanted = None  # a missing label is counted once, for the residue
+        else:
+            if not any(isinstance(a, _BioDisorderedAtom) for a in res.child_list):
+                continue
+            label = _pick_label(_label_occupancy([res]), altloc)
+            wanted = explicit
+        n_atoms, n_fallback = _keep_atom_locations(res, label, replaced, wanted)
+        counts["atoms"] += n_atoms
+        counts["fallback"] += n_fallback
+    if replaced:
+        _move_connections(entity, replaced, QUIET)
+    if counts["fallback"] and not QUIET:
+        warnings.warn(
+            f"{counts['fallback']} atom(s) or residue(s) had no location {altloc!r}"
+            " and kept another label instead."
+        )
+    return counts
+
+
+def _move_connections(entity, replaced, QUIET):
+    """Point the matched connections of the models above ``entity`` at the atoms
+    kept. Matches are updated in place rather than rebuilt from ``connect_dict``:
+    records no longer match atoms that were renamed since parsing (e.g. ions by
+    ``OrganizedModel``). The records of dropped connections are removed from
+    ``connect_dict`` too, since some consumers (the pyCHARMM adaptor's DISU
+    patches) read the records."""
+    for model in _models_of(entity):
+        lost = {}
+        for kind, pairs in getattr(model, "connect_atoms", {}).items():
+            kept, dropped = [], []
+            for pair in pairs:
+                moved = []
+                for atom in pair:
+                    old, new = replaced.get(id(atom), (atom, atom))
+                    moved.append(new if old is atom else atom)
+                if any(a is None for a in moved):
+                    dropped.append(pair)
+                else:
+                    kept.append(tuple(moved))
+            pairs[:] = kept
+            if dropped:
+                lost[kind] = len(dropped)
+                _drop_connect_records(model, kind, dropped)
+        if lost and not QUIET:
+            warnings.warn(
+                "Connections to a discarded alternate location were dropped from "
+                f"model {model.id}: {lost}"
+            )
+
+
+def _record_names(record_atom, atom):
+    """True if one atom entry of a connect record names ``atom``."""
+    residue = atom.parent
+    chain = residue.parent if residue is not None else None
+    if chain is None:
+        return False
+    altloc = record_atom.get("altloc")
+    resseq = record_atom.get("resseq")
+    if resseq is None:  # heterogens are recorded by name, without a number
+        same_residue = str(record_atom.get("resname")) == residue.resname
+    else:
+        same_residue = resseq == residue.id[1]
+    return (
+        record_atom.get("chain") == chain.id
+        and same_residue
+        and record_atom.get("atom_id") == atom.get_id()
+        and (not altloc or not altloc.strip() or altloc == atom.get_altloc())
+    )
+
+
+def _drop_connect_records(model, kind, dropped_pairs):
+    """Remove from ``model.connect_dict[kind]`` the records of ``dropped_pairs``.
+    The dict and the list are replaced, not edited: models of one structure share
+    the dict, and an ``OrganizedModel`` shares the parsed model's lists."""
+    records = getattr(model, "connect_dict", {}).get(kind)
+    if not records:
+        return
+    keep = []
+    for record in records:
+        a, b = record[0], record[1]
+        if any(
+            (_record_names(a, x) and _record_names(b, y))
+            or (_record_names(a, y) and _record_names(b, x))
+            for x, y in dropped_pairs
+        ):
+            continue
+        keep.append(record)
+    # StructureBuilder gives every model of a structure the same dict
+    model.connect_dict = dict(model.connect_dict)
+    model.connect_dict[kind] = keep
