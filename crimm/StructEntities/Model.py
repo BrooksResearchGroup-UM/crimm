@@ -119,6 +119,9 @@ class Model(_Model):
                 continue
             else:
                 residue = chain[resseq]
+            if residue.is_disordered() == 2 and residue.disordered_has_id(resname):
+                # sequence heterogeneity: the record names one alternative
+                residue = residue.child_dict[resname]
             if residue.resname != resname:
                 warnings.warn(
                     f"Residue {resseq} in chain {chain_id} has name "

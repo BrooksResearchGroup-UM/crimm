@@ -380,6 +380,8 @@ class StructureBuilder:
 
     def set_connect(self, connect_dict):
         """Set the connect information (disulfide bonds, etc) for atoms in each model."""
+        # records may name a shared atom in any alternative (#189)
+        self.share_blank_atoms()
         for model in self.structure:
             model.set_connect(connect_dict)
 

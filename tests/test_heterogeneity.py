@@ -8,6 +8,7 @@ B and C for Ile).
 
 import warnings
 
+import numpy as np
 import pytest
 from conftest import DATA_DIR, parse_structure
 
@@ -136,3 +137,45 @@ def test_blank_altloc_atom_in_a_later_alternative(tmp_path):
     pro, ser = res.child_dict["PRO"], res.child_dict["SER"]
     assert set(_heavy(pro)) == {"CA", "N"} and set(_heavy(ser)) == {"CA", "N"}
     assert pro["N"].get_altloc() == ser["N"].get_altloc() == " "
+
+
+def _build_late_blank(builder):
+    """Alternative A (PRO) lacks N; the blank-altloc N comes with SER."""
+    builder.init_structure("late")
+    builder.set_header({})
+    builder.init_model(0)
+    builder.init_chain("A")
+    builder.init_seg("    ")
+    atoms = (
+        ("PRO", "CA", "A", 0.0),
+        ("SER", "N", " ", 1.0),
+        ("SER", "CA", "B", 0.1),
+    )
+    for resname, name, altloc, x in atoms:
+        builder.init_residue(resname, " ", 22, " ")
+        builder.init_atom(
+            name,
+            np.array([x, 0.0, 0.0]),
+            5.0,
+            0.5,
+            altloc,
+            f" {name:<3}",
+            None,
+            name[0],
+        )
+
+
+@pytest.mark.parametrize("resname", ["PRO", "SER"])
+def test_connect_record_names_an_alternative_before_sharing(resname):
+    """Records are resolved before get_structure(); the N named for PRO is the
+    one listed with SER, so it must already be shared (#189)."""
+    builder = StructureBuilder()
+    _build_late_blank(builder)
+    record = {"chain": "A", "resname": resname, "resseq": 22, "altloc": None}
+    builder.set_connect(
+        {"covale": [({**record, "atom_id": "N"}, {**record, "atom_id": "CA"})]}
+    )
+    model = builder.get_structure().models[0]
+    ((n_atom, ca_atom),) = model.connect_atoms["covale"]
+    alternative = model.child_list[0][22].child_dict[resname]
+    assert n_atom.parent is alternative and ca_atom.parent is alternative
