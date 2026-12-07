@@ -116,3 +116,23 @@ def test_duplicate_id_in_a_plain_chain_makes_a_disordered_residue():
     (res,) = chain.child_list
     assert isinstance(res, DisorderedResidue)
     assert set(res.child_dict) == {"PRO", "SER"}
+
+
+def test_blank_altloc_atom_in_a_later_alternative(tmp_path):
+    """The shared atom may come with the second name, not the first."""
+    lines = [
+        "ATOM      1  CA APRO A  22       0.000   0.000   0.000  0.50  5.00           C",
+        "ATOM      2  N   SER A  22       1.000   0.000   0.000  1.00  5.00           N",
+        "ATOM      3  CA BSER A  22       0.100   0.000   0.000  0.50  5.00           C",
+        "END",
+    ]
+    path = tmp_path / "late_blank.pdb"
+    path.write_text("\n".join(lines) + "\n")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        structure = PDBParser(QUIET=True).get_structure(str(path))
+    (res,) = structure.models[0].child_list[0].child_list
+    assert isinstance(res, DisorderedResidue)
+    pro, ser = res.child_dict["PRO"], res.child_dict["SER"]
+    assert set(_heavy(pro)) == {"CA", "N"} and set(_heavy(ser)) == {"CA", "N"}
+    assert pro["N"].get_altloc() == ser["N"].get_altloc() == " "

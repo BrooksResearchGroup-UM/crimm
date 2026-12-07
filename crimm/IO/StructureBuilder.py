@@ -267,6 +267,10 @@ class StructureBuilder:
         Checks will be performed to determine if the atom is duplicated,
         and DisorderedAtom object will be instantiated and filled if necessary.
         """
+        if residue.is_disordered() == 2:
+            # Atoms of an alternative go to that alternative (the selected
+            # child); DisorderedResidue.add refuses a blank-altloc atom.
+            residue = residue.disordered_get()
         name = self._assign_atom_names(atom, residue)
         if atom.altloc == " ":
             # The atom is not disordered
