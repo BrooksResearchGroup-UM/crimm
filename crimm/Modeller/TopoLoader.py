@@ -108,7 +108,14 @@ chain_type_def_lookup = {
     "CoSolvent": "synthetic_polymer",
 }
 
-protein_n_term_patch_correction = {"PRO": "PROP", "GLY": "GLYP"}
+# The N-terminal patch PRO and GLY need in place of the one requested, following
+# the CHARMM36m RTF: PRO has no HN, so it takes its own patches; GLY has HA1 and
+# HA2 instead of HA, so it takes its own charged and neutral termini and the
+# acetyl caps as they are (#183).
+protein_n_term_patch_correction = {
+    "PRO": {"NTER": "PROP", "ACE": "ACP", "ACED": "ACPD"},
+    "GLY": {"NTER": "GLYP", "NNEU": "NGNE"},
+}
 _DNA_PDB_RESNAME_MAP = {"DA": "ADE", "DC": "CYT", "DG": "GUA", "DT": "THY"}
 
 
@@ -1909,8 +1916,8 @@ class TopologyGenerator:
         chain.sort_residues()
         if auto_correct_first_patch:
             corrected_first = protein_n_term_patch_correction.get(
-                chain.residues[0].resname, first
-            )
+                chain.residues[0].resname, {}
+            ).get(first, first)
             if corrected_first != first and not QUIET:
                 warnings.warn(
                     f"Corrected first patch from {first} to {corrected_first}"
