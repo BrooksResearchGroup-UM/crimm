@@ -12,7 +12,7 @@ This is used by the MMCIFparser classes.
 import warnings
 
 from crimm.StructEntities.Atom import Atom, DisorderedAtom
-from crimm.StructEntities.Chain import Chain, Heterogens, PolymerChain
+from crimm.StructEntities.Chain import Chain, Heterogens
 from crimm.StructEntities.Model import Model
 from crimm.StructEntities.Residue import DisorderedResidue, Heterogen, Residue
 from crimm.StructEntities.Structure import Structure
@@ -48,15 +48,6 @@ class StructureBuilder:
         self.segid = None
         self.residue = None
         self.atom = None
-
-    def _is_completely_disordered(self, residue):
-        """Return 1 if all atoms in the residue have a non blank altloc (PRIVATE)."""
-        atom_list = residue.get_unpacked_list()
-        for atom in atom_list:
-            altloc = atom.get_altloc()
-            if altloc == " ":
-                return 0
-        return 1
 
     # Public methods called by the Parser classes
     def set_resolution(self, resolution):
@@ -156,35 +147,27 @@ class StructureBuilder:
             )
             return duplicate_residue
 
-        # Make a new DisorderedResidue object and put all
-        # the Residue objects with the id (field, resseq, icode) in it.
-        # These residues each should be completely disordered,
-        # i.e. they have non-blank altlocs for all their atoms.
-        # If not, the mmCIF file probably contains ambiguous
-        # atom altloc definitions (e.g. PDB ID: 2BWX Residue 249 (CYS|CSO))
-        if not self._is_completely_disordered(duplicate_residue):
-            # if this exception is ignored, a residue will be missing.
-            raise AtomAltLocException(
-                f"Blank altlocs in duplicate residue {resname} "
-                f"('{field}', {resseq:d}, '{icode}')"
-            )
-
+        # Make a new DisorderedResidue object and put all the Residue objects
+        # with the id (field, resseq, icode) in it. Atoms with a blank altloc
+        # (e.g. the backbone N in 1EJG Pro22/Ser22) belong to every alternative;
+        # get_structure() copies them into the alternatives that lack them (#189).
+        # Replace the residue in place, so the chain keeps its residue order.
+        index = next(
+            i for i, r in enumerate(chain.child_list) if r is duplicate_residue
+        )
         chain.detach_child(duplicate_residue.id)
         disordered_residue = DisorderedResidue(duplicate_residue.id)
         chain.add(disordered_residue)
+        chain.child_list.insert(index, chain.child_list.pop())
         disordered_residue.disordered_add(duplicate_residue)
         disordered_residue.disordered_add(new_residue)
         return disordered_residue
 
     def add_residue(self, residue, chain):
         """Add a residue to the current chain, and set it as the current residue
-        to be built"""
-        if not isinstance(chain, PolymerChain):
-            # if current chain is not a polymer, we simply add the residue
-            # to the chain
-            chain.add(residue)
-            return residue
-
+        to be built. A residue whose id is already in the chain under another
+        name becomes an alternative of a DisorderedResidue, in any chain type: PDB
+        chains are plain Chains while they are parsed (#190)."""
         res_id = residue.get_id()
         if chain.has_id(res_id):
             duplicated_res_id = res_id
@@ -284,6 +267,10 @@ class StructureBuilder:
         Checks will be performed to determine if the atom is duplicated,
         and DisorderedAtom object will be instantiated and filled if necessary.
         """
+        if residue.is_disordered() == 2:
+            # Atoms of an alternative go to that alternative (the selected
+            # child); DisorderedResidue.add refuses a blank-altloc atom.
+            residue = residue.disordered_get()
         name = self._assign_atom_names(atom, residue)
         if atom.altloc == " ":
             # The atom is not disordered
@@ -352,8 +339,39 @@ class StructureBuilder:
         """Set standard deviation of atom position of current Atom."""
         self.atom.set_sigatm(sigatm_array)
 
+    @staticmethod
+    def _share_blank_atoms(disordered_residue):
+        """Copy the atoms with a blank altloc of each alternative into the other
+        alternatives that lack an atom of that name. A blank altloc means the
+        atom is in every conformer; the file lists it once, in one residue."""
+        children = list(disordered_residue.child_dict.values())
+        for donor in children:
+            for index, atom in enumerate(donor.child_list):
+                if atom.is_disordered() == 2 or atom.get_altloc() != " ":
+                    continue
+                for child in children:
+                    if child is donor or child.has_id(atom.get_id()):
+                        continue
+                    shared = atom.copy()
+                    child.add(shared)
+                    # keep the donor's atom order (N first for a backbone N)
+                    child.child_list.insert(
+                        min(index, len(child.child_list) - 1),
+                        child.child_list.pop(),
+                    )
+
+    def share_blank_atoms(self):
+        """Give every alternative of every DisorderedResidue the atoms that the
+        file lists once with a blank altloc (#189, #190)."""
+        for model in self.structure:
+            for chain in model:
+                for residue in chain.child_list:
+                    if residue.is_disordered() == 2:
+                        self._share_blank_atoms(residue)
+
     def get_structure(self):
         """Return the structure."""
+        self.share_blank_atoms()
         # Add the header dict
         self.structure.header = self.header
         self.structure.resolution = self.resolution
@@ -362,6 +380,8 @@ class StructureBuilder:
 
     def set_connect(self, connect_dict):
         """Set the connect information (disulfide bonds, etc) for atoms in each model."""
+        # records may name a shared atom in any alternative (#189)
+        self.share_blank_atoms()
         for model in self.structure:
             model.set_connect(connect_dict)
 

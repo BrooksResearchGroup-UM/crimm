@@ -139,9 +139,23 @@ class BaseChain(_Chain):
 
     ## TODO(#69): move this to the structure builder
     def _disordered_reset_residue(self, disordered_residue):
-        for resname, child_residue in disordered_residue.child_dict.items():
-            if child_residue.id == disordered_residue.id:
-                disordered_residue.disordered_select(resname)
+        """Select the alternative that holds the first altloc label (usually A).
+        All alternatives share the wrapper's id, so the id cannot choose (#153)."""
+
+        def first_label(child):
+            labels = [
+                atom.get_altloc()
+                for atom in child.get_unpacked_list()
+                if atom.get_altloc().strip()
+            ]
+            return min(labels) if labels else "~"
+
+        resname = min(
+            disordered_residue.child_dict,
+            key=lambda name: first_label(disordered_residue.child_dict[name]),
+        )
+        disordered_residue.disordered_select(resname)
+        self._disordered_reset_atom(disordered_residue.selected_child)
 
     def _disordered_reset_atom(self, residue):
         for atom in residue.get_unpacked_list():

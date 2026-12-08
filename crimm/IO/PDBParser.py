@@ -251,6 +251,8 @@ class PDBParser(_PDBParser):
                 new_chains = [c for c in new_chains if c.chain_type != "Solvent"]
             for chain in new_chains:
                 chain.set_parent(model)
+                # alternatives of a DisorderedResidue: select altloc A (#190)
+                chain.reset_disordered_residues()
             model.child_list = new_chains
             model.child_dict = {c.id: c for c in new_chains}
         return structure
