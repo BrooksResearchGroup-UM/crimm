@@ -7,6 +7,7 @@ from typing import List, Tuple
 
 import numpy as np
 from Bio.Data.PDBData import protein_letters_1to3, protein_letters_3to1_extended
+from Bio.Seq import Seq
 
 from crimm.Data.cgenff_mass_dict import CGENFF_MASS_TABLE
 from crimm.IO.PRMParser import categorize_lines, parse_line_dict
@@ -2152,10 +2153,77 @@ class TopologyGenerator:
         # 3. Wrap in OrganizedModel for chain classification
         organized = OrganizedModel(model, fetch_web_data=False)
 
+        # 3a. The sequence records of the polymer chains come from the files:
+        # a CRD has no SEQRES, and an empty reported_res breaks masked_seq (#182)
+        self._set_reported_residues(organized, psf_data, QUIET=QUIET)
+
         # 4. Apply topology definitions from bundled toppar
         self._apply_topology_from_toppar(organized, psf_data, QUIET=QUIET)
 
         return organized
+
+    # CHARMM names of the nucleobases; HSD/HSE/HSP are read as HIS
+    _CHARMM_SEQ_NAMES = {"HSD": "HIS", "HSE": "HIS", "HSP": "HIS"}
+    _CHARMM_NUCLEIC_LETTERS = {
+        "ADE": "A",
+        "CYT": "C",
+        "GUA": "G",
+        "THY": "T",
+        "URA": "U",
+    }
+
+    @classmethod
+    def _set_reported_residues(cls, model, psf_data, QUIET=False):
+        """Fill ``reported_res``, ``can_seq`` and ``known_seq`` of each polymer chain
+        from the residues the PSF lists for the chain's segment, and check them
+        against the residues read from the CRD.
+
+        HSD, HSE and HSP are reported as HIS, as ``Chain.missing_res`` reads
+        them. A residue named in only one of the two files is reported in a
+        warning; the PSF's list is kept.
+        """
+        psf_residues = {}
+        for psf_atom in psf_data.atoms:
+            segid = psf_atom.segid.strip()
+            entry = (psf_atom.resid.strip(), psf_atom.resname.strip())
+            seg_residues = psf_residues.setdefault(segid, [])
+            if not seg_residues or seg_residues[-1] != entry:
+                seg_residues.append(entry)
+
+        for chain in model:
+            if not isinstance(chain, PolymerChain) or len(chain) == 0:
+                continue
+            segid = getattr(chain.child_list[0], "segid", "").strip()
+            if segid not in psf_residues:
+                continue
+            reported_res = []
+            for resid, resname in psf_residues[segid]:
+                try:
+                    resseq = int(resid)
+                except ValueError:
+                    # insertion codes (e.g. 27A) have no place in reported_res
+                    continue
+                reported_res.append(
+                    (resseq, cls._CHARMM_SEQ_NAMES.get(resname, resname))
+                )
+            letters = {**chain.letter_3to1_dict, **cls._CHARMM_NUCLEIC_LETTERS}
+            seq = "".join(letters.get(resname, "X") for _, resname in reported_res)
+            chain.reported_res = reported_res
+            chain.can_seq = Seq(seq)
+            chain.known_seq = Seq(seq)
+
+            crd_residues = {
+                (res.id[1], cls._CHARMM_SEQ_NAMES.get(res.resname, res.resname))
+                for res in chain
+            }
+            only_psf = sorted(set(reported_res) - crd_residues)
+            only_crd = sorted(crd_residues - set(reported_res))
+            if (only_psf or only_crd) and not QUIET:
+                warnings.warn(
+                    f"Segment {segid} (chain {chain.id}): residues in the PSF but "
+                    f"not the CRD: {only_psf[:5]}; in the CRD but not the PSF: "
+                    f"{only_crd[:5]}"
+                )
 
     def _apply_topology_from_toppar(self, model, psf_data, QUIET=False):
         """Apply topology definitions to all residues and override from PSF.
@@ -2240,7 +2308,10 @@ class TopologyGenerator:
                 if resname in self.cur_defs:
                     res_def = self.cur_defs[resname]
                     if is_polymer:
-                        if i_res == 0:
+                        if len(residues) == 1:
+                            # alone in its chain: capped at both ends (#182)
+                            patch_loc = "BOTH"
+                        elif i_res == 0:
                             patch_loc = "NTER"
                         elif i_res == len(residues) - 1:
                             patch_loc = "CTER"
@@ -2301,7 +2372,10 @@ class TopologyGenerator:
         res_def : ResidueDefinition
             Unpatched definition for the residue name
         patch_loc : str
-            'NTER', 'CTER' or 'MIDCHAIN', from the residue's place in its chain
+            'NTER', 'CTER' or 'MIDCHAIN', from the residue's place in its chain,
+            or 'BOTH' for a residue alone in its chain: the first patch of a
+            candidate is then placed at NTER and the second at CTER, as
+            ``patch_chain`` applies them (RTFs list N-terminal patches first)
         psf_atom_map : dict
             Mapping of (segid, resid, atomname) to PSFAtom
         QUIET : bool
@@ -2349,12 +2423,15 @@ class TopologyGenerator:
                 if "DISU" in combo and len(combo) > 1:
                     continue
                 definition = res_def
-                for patch in combo:
+                for i_patch, patch in enumerate(combo):
+                    loc = patch_loc
+                    if patch_loc == "BOTH":
+                        loc = "NTER" if i_patch == 0 else "CTER"
                     key = self._patched_definition_cache_key(
-                        definition, patch, "MIDCHAIN" if patch == "DISU" else patch_loc
+                        definition, patch, "MIDCHAIN" if patch == "DISU" else loc
                     )
                     definition = self._get_patched_definition(
-                        definition, patch, patch_loc, cache=trials
+                        definition, patch, loc, cache=trials
                     )
                 score = n_mismatches(definition)
                 if score is not None and (best_score is None or score < best_score):
