@@ -861,7 +861,7 @@ class ChainLoopBuilder:
                 f"{listed} is present under another residue name and is not "
                 f"replaced from template {structure_id}. To use the sequence's "
                 "residue, renumber the chain with "
-                "renumber_by_sequence(substitute_mismatches=True)."
+                'renumber_by_sequence(on_mismatch="substitute").'
             )
         return out
 

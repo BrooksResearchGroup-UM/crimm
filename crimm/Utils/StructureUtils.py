@@ -353,6 +353,7 @@ def merge_chains(chains, new_chain_id=None, sequence=None, **renumber_kwargs):
         for res in sorted(chain, key=lambda r: r.id[1:]):
             new_res = res.copy()
             new_res.xtra.setdefault("source_id", (source, res.id))
+            _keep_author_seq_id(new_res, res.id[1])
             residues.append(new_res)
 
     seq = "".join(_one_letter(res.resname, chain_type) for res in residues)
@@ -379,16 +380,38 @@ def merge_chains(chains, new_chain_id=None, sequence=None, **renumber_kwargs):
     return merged
 
 
-def _split_at_breaks(residues, bond_cutoff):
-    """Split residues (in order) wherever the C(i)-N(i+1) bond is broken."""
+# Atoms of the bond between consecutive residues: (atom of i, atom of i + 1)
+_LINK_ATOMS = {
+    "Polypeptide(L)": ("C", "N"),
+    "Polyribonucleotide": ("O3'", "P"),
+    "Polydeoxyribonucleotide": ("O3'", "P"),
+}
+
+
+def _keep_author_seq_id(res, resseq):
+    """Record the residue's number in the file as its author number, unless the
+    parser already gave it one (mmCIF's auth_seq_id)."""
+    targets = [res]
+    if res.is_disordered() == 2:
+        targets = list(res.child_dict.values())
+    for target in targets:
+        if getattr(target, "author_seq_id", None) is None:
+            target.author_seq_id = resseq
+
+
+def _split_at_breaks(residues, bond_cutoff, link_atoms=("C", "N")):
+    """Split residues (in order) wherever the bond between consecutive residues,
+    C(i)-N(i+1) for a peptide and O3'(i)-P(i+1) for a nucleic acid, is broken."""
+    prev_atom, next_atom = link_atoms
     pieces = []
     for res in residues:
         if pieces:
             prev = pieces[-1][-1]
             if (
-                "C" in prev
-                and "N" in res
-                and np.linalg.norm(prev["C"].coord - res["N"].coord) <= bond_cutoff
+                prev_atom in prev
+                and next_atom in res
+                and np.linalg.norm(prev[prev_atom].coord - res[next_atom].coord)
+                <= bond_cutoff
             ):
                 pieces[-1].append(res)
                 continue
@@ -479,44 +502,64 @@ def _place_pieces(pieces, piece_seqs, sequence, min_identity):
     return winners[0][1]
 
 
+_ON_MISMATCH = ("raise", "keep", "substitute")
+# Default largest link distance, in Å: C-N peptide bond 1.33, O3'-P 1.61
+_DEFAULT_BOND_CUTOFF = {"Polypeptide(L)": 1.8, "nucleic": 2.0}
+_DNA_RESNAMES = ("DA", "DC", "DG", "DT", "DU", "DI", "DN")
+
+
 def renumber_by_sequence(
     chain,
     sequence,
     min_identity=0.8,
-    substitute_mismatches=False,
-    bond_cutoff=1.8,
+    on_mismatch="raise",
+    bond_cutoff=None,
     new_chain_id=None,
+    substitute_mismatches=None,
 ):
-    """Number a protein chain by a canonical sequence, so missing residues become gaps.
+    """Number a polymer chain by its sequence, so missing residues become gaps.
 
     For structures without sequence information (PDB files) or with numbering
     that does not follow the sequence. The chain is cut into unbroken pieces
-    wherever the C-N peptide bond is longer than ``bond_cutoff``; each piece is
-    placed on the sequence without gaps, in order, at the position with the most
+    wherever the bond between consecutive residues (C-N for a peptide, O3'-P
+    for a nucleic acid) is longer than ``bond_cutoff``; each piece is placed on
+    the sequence without gaps, in order, at the position with the most
     identical residues. No alignment parameters need tuning. The input chain is
     not modified.
 
+    Each residue's number in the input becomes its ``author_seq_id`` (unless the
+    parser already set one, as mmCIF does), and ``residue.xtra["source_id"]``
+    records ``(author chain id, original residue id)``.
+
     Residues that differ from the sequence (mutations, engineered residues) are
-    kept by default and the chain's canonical sequence records the residue that
-    is present, so they are never treated as missing. With
-    ``substitute_mismatches=True`` they are renamed to the sequence's residue and
-    reduced to backbone atoms (plus CB unless the new residue is GLY); the
-    topology generator rebuilds the side chain. A warning lists them either way.
+    handled by ``on_mismatch``:
+
+    - ``"raise"`` (default): raise ``ValueError`` listing them.
+    - ``"keep"``: keep them; the chain's canonical sequence records the residue
+      that is present, so they are never treated as missing. A warning lists them.
+    - ``"substitute"``: rename them to the sequence's residue and reduce them to
+      backbone atoms (plus CB unless the new residue is GLY); the topology
+      generator rebuilds the side chain. A warning lists them. Polypeptides only.
 
     Parameters
     ----------
     chain : PolymerChain
-        Polypeptide chain to renumber, e.g. from :func:`merge_chains`.
+        Polypeptide or nucleic acid chain to renumber, e.g. from :func:`merge_chains`.
     sequence : str
-        Canonical one-letter sequence of the whole chain. ``X`` matches anything.
+        One-letter sequence of the whole chain. ``X`` (``N`` for a nucleic
+        acid) matches anything.
     min_identity : float
         Lowest fraction of identical residues for a piece to be placed.
-    substitute_mismatches : bool
-        Replace residues that differ from the sequence (see above).
-    bond_cutoff : float
-        Largest C-N distance, in Å, still treated as a peptide bond.
+    on_mismatch : {"raise", "keep", "substitute"}
+        What to do with residues that differ from the sequence (see above).
+    bond_cutoff : float, optional
+        Largest link distance, in Å, still treated as a bond. Default 1.8 for
+        a peptide (C-N) and 2.0 for a nucleic acid (O3'-P).
     new_chain_id : str, optional
         ID of the new chain. Default: the input chain's ID.
+    substitute_mismatches : bool, optional
+        Deprecated; use ``on_mismatch``. True means ``"substitute"`` and False
+        ``"keep"``.
 
     Returns
     -------
@@ -524,12 +567,37 @@ def renumber_by_sequence(
         New chain numbered 1..len(sequence). ``chain.sequence_mapping`` lists,
         for each piece, where it was placed, its identity and its mismatches.
     """
-    chain_type = getattr(chain, "chain_type", None)
-    if chain_type != "Polypeptide(L)":
-        raise NotImplementedError(
-            f"renumber_by_sequence supports polypeptide chains only, not {chain_type}."
+    if substitute_mismatches is not None:
+        warnings.warn(
+            "substitute_mismatches is deprecated; use "
+            'on_mismatch="substitute" or on_mismatch="keep".',
+            DeprecationWarning,
+            stacklevel=2,
         )
+        on_mismatch = "substitute" if substitute_mismatches else "keep"
+    if on_mismatch not in _ON_MISMATCH:
+        raise ValueError(
+            f"on_mismatch must be one of {_ON_MISMATCH}, not {on_mismatch!r}."
+        )
+    chain_type = getattr(chain, "chain_type", None)
+    if chain_type not in _LINK_ATOMS:
+        raise NotImplementedError(
+            "renumber_by_sequence supports polypeptide and nucleic acid chains, "
+            f"not {chain_type}."
+        )
+    is_peptide = chain_type == "Polypeptide(L)"
+    if on_mismatch == "substitute" and not is_peptide:
+        raise NotImplementedError(
+            'on_mismatch="substitute" supports polypeptide chains only.'
+        )
+    if bond_cutoff is None:
+        bond_cutoff = _DEFAULT_BOND_CUTOFF[
+            "Polypeptide(L)" if is_peptide else "nucleic"
+        ]
     sequence = str(sequence).strip().upper()
+    if not is_peptide:
+        # N is the nucleic acids' "any"
+        sequence = sequence.replace("N", "X")
     residues = sorted(chain, key=lambda r: r.id[1:])
     if len(residues) == 0:
         raise ValueError(f"{chain} has no residues.")
@@ -538,16 +606,25 @@ def renumber_by_sequence(
     for res in residues:
         new_res = res.copy()
         new_res.xtra.setdefault("source_id", (source, res.id))
+        _keep_author_seq_id(new_res, _source_resseq(new_res)[1])
         copies.append(new_res)
 
-    pieces = _split_at_breaks(copies, bond_cutoff)
+    pieces = _split_at_breaks(copies, bond_cutoff, _LINK_ATOMS[chain_type])
     piece_seqs = [
         "".join(_one_letter(r.resname, chain_type) for r in p) for p in pieces
     ]
     placements = _place_pieces(pieces, piece_seqs, sequence, min_identity)
 
+    is_dna = chain_type == "Polydeoxyribonucleotide" or any(
+        res.resname in _DNA_RESNAMES for res in residues
+    )
+
     def three_letter(letter):
-        return protein_letters_1to3.get(letter, "UNK").upper()
+        if is_peptide:
+            return protein_letters_1to3.get(letter, "UNK").upper()
+        if letter not in "ACGTUI":
+            return "DN" if is_dna else "N"
+        return f"D{letter}" if is_dna else letter
 
     canon = list(sequence)
     resnames = [three_letter(letter) for letter in sequence]
@@ -561,17 +638,18 @@ def renumber_by_sequence(
             src_chain, src_resseq = _source_resseq(res)
             offsets.setdefault(src_chain, set()).add(pos - src_resseq)
             res.id = (res.id[0], pos, " ")
-            if _letters_match(letter, sequence[pos - 1]):
+            matched = _matching_name(res, letter, sequence[pos - 1], chain_type)
+            if matched is not None:
                 # Keep the observed name (MSE for M, any name at an X), so
                 # missing_res, which compares names, counts it as present.
-                if res.resname not in ("HSD", "HSE", "HSP"):
-                    resnames[pos - 1] = res.resname
+                if matched not in ("HSD", "HSE", "HSP"):
+                    resnames[pos - 1] = matched
                 continue
             expected = resnames[pos - 1]
             piece_mismatches.append((pos, res.resname, expected))
-            if substitute_mismatches:
+            if on_mismatch == "substitute":
                 _substitute_residue(res, expected)
-            else:
+            elif on_mismatch == "keep":
                 canon[pos - 1] = letter
                 resnames[pos - 1] = res.resname
         mismatches.extend(piece_mismatches)
@@ -591,11 +669,17 @@ def renumber_by_sequence(
         listed = ", ".join(
             f"{obs}{pos} (sequence: {exp})" for pos, obs, exp in mismatches
         )
+        if on_mismatch == "raise":
+            raise ValueError(
+                f"Residues that differ from the sequence: {listed}. Pass "
+                'on_mismatch="keep" to keep them, or on_mismatch="substitute" to '
+                "replace them by the sequence's residue."
+            )
         action = (
             "replaced by the sequence's residue; their side chains are rebuilt by the "
             "topology generator"
-            if substitute_mismatches
-            else "kept as in the structure (substitute_mismatches=True replaces them)"
+            if on_mismatch == "substitute"
+            else 'kept as in the structure (on_mismatch="substitute" replaces them)'
         )
         warnings.warn(f"Residues that differ from the sequence, {action}: {listed}.")
     for src_chain, chain_offsets in offsets.items():
@@ -622,6 +706,21 @@ def renumber_by_sequence(
     new_chain.sort_residues()
     new_chain.sequence_mapping = mapping
     return new_chain
+
+
+def _matching_name(res, letter, expected, chain_type):
+    """Name of the residue that matches the sequence's letter, or None.
+
+    At a position with two residue names (a DisorderedResidue, #189) any
+    alternative may match the sequence, not only the selected one.
+    """
+    if _letters_match(letter, expected):
+        return res.resname
+    if res.is_disordered() == 2:
+        for name in res.child_dict:
+            if _letters_match(_one_letter(name, chain_type), expected):
+                return name
+    return None
 
 
 def _res_source_label(res):
