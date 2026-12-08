@@ -170,3 +170,33 @@ def test_pdb_parser_keeps_hetatm_residues_of_a_polymer_chain():
     )
     resnames = sorted(res.resname for res in structure.get_residues())
     assert resnames == ["ALA", "ALD", "HOH"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=IndexError,
+    reason="#195: PDBParser leaves reported_res empty, and Chain.masked_seq "
+    "indexes it for a chain of one residue",
+)
+def test_single_residue_chain_gets_topology(load_structure, tmp_path):
+    import warnings
+
+    from crimm.Modeller import TopologyGenerator
+    from crimm.StructEntities.OrganizedModel import OrganizedModel
+
+    gln = load_structure("1ubq").models[0].child_list[0][2]
+    lines = []
+    for i, atom in enumerate(gln, start=1):
+        name = f" {atom.name}" if len(atom.name) < 4 else atom.name
+        x, y, z = atom.coord
+        lines.append(
+            f"ATOM  {i:5d} {name:<4} GLN A   2    {x:8.3f}{y:8.3f}{z:8.3f}"
+            f"  1.00  0.00          {atom.element:>2}"
+        )
+    path = tmp_path / "gln.pdb"
+    path.write_text("\n".join(lines + ["END"]) + "\n")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = OrganizedModel(PDBParser(QUIET=True).get_structure(str(path)))
+        TopologyGenerator().generate_model(model, QUIET=True)
+    assert model.protein[0].residues[0].topo_definition is not None

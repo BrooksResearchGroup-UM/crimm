@@ -400,12 +400,6 @@ def test_no_fitting_patch_warns_unless_quiet(quiet):
     assert len(fits) == (0 if quiet else 1)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=IndexError,
-    reason="#182: a chain built from the CRD has no reported_res, and "
-    "Chain.masked_seq indexes it",
-)
 def test_load_psf_crd_single_residue_chain(organized_model, tmp_path):
     """Alanine-dipeptide-like chain: one residue capped with ACE and CT3."""
     model = organized_model("1ubq")
@@ -423,6 +417,43 @@ def test_load_psf_crd_single_residue_chain(organized_model, tmp_path):
         write_crd(model, crd_path)
     reloaded = reload(psf_path, crd_path)
     assert_same_definitions(model.protein[0], reloaded.protein[0])
+    chain = reloaded.protein[0]
+    assert chain.reported_res == [(2, "GLN")]
+    assert str(chain.can_seq) == "Q"
+    assert chain.is_continuous()
+
+
+@pytest.mark.parametrize("pdb_id", ["1ubq", "1crn", "2igd"])
+def test_load_psf_crd_reports_the_psf_residues(written, pdb_id):
+    """reported_res and the sequences come from the PSF; they match the model
+    written (HSD/HSE/HSP read as HIS) and leave nothing missing (#182)."""
+    model, psf_path, crd_path = written(pdb_id)
+    reloaded = reload(psf_path, crd_path)
+    for original, chain in zip(model.protein, reloaded.protein):
+        present = [
+            (res.id[1], "HIS" if res.resname in ("HSD", "HSE", "HSP") else res.resname)
+            for res in original
+        ]
+        assert chain.reported_res == present
+        assert chain.missing_res == []
+        assert str(chain.can_seq) == str(chain.known_seq) == str(original.seq)
+        assert chain.is_continuous()
+
+
+def test_load_psf_crd_warns_when_the_files_disagree(written):
+    """A residue the PSF lists and the CRD does not is reported."""
+    from crimm.IO.PSFReader import read_psf
+
+    _, psf_path, crd_path = written("1crn")
+    reloaded = reload(psf_path, crd_path)
+    chain = reloaded.protein[0]
+    chain.detach_child(chain.child_list[-1].id)
+    with pytest.warns(
+        UserWarning, match=r"in the PSF but not the CRD: \[\(46, 'ASN'\)\]"
+    ):
+        TopologyGenerator._set_reported_residues(reloaded, read_psf(psf_path))
+    assert chain.reported_res[-1] == (46, "ASN")
+    assert chain.missing_res == [(46, "ASN")]
 
 
 @pytest.mark.xfail(
