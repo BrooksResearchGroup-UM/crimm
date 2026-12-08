@@ -212,7 +212,7 @@ def test_load_psf_crd_restores_charges(written, pdb_id):
     [
         ("NTER", "CTER", 1),
         ("NTER", "CT2", 10),  # GLY 10: NTER becomes GLYP
-        ("ACE", "CTER", 19),  # PRO 19: ACE becomes PROP
+        ("ACE", "CTER", 19),  # PRO 19: ACE becomes ACP
         ("ACP", "CNEU", 19),
         ("NNEU", "PCTE", 1),
     ],
