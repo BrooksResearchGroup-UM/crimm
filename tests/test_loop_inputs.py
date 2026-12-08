@@ -134,10 +134,18 @@ def test_merge_with_sequence_numbers_by_sequence_and_finds_gaps(ubq_chain, tmp_p
         assert res["CA"].coord == pytest.approx(ubq_chain[res.id[1]]["CA"].coord)
 
 
-def test_mismatch_kept_by_default_and_not_a_gap(ubq_chain, tmp_path):
+def test_mismatch_raises_by_default(ubq_chain, tmp_path):
+    model = _pieces_pdb(ubq_chain, tmp_path, mutate={45: "TRP"})
+    with pytest.raises(ValueError, match=r"TRP45 \(sequence: PHE\).*on_mismatch"):
+        merge_chains([model["A"], model["B"]], sequence=UBQ_SEQ)
+
+
+def test_mismatch_kept_on_request_and_not_a_gap(ubq_chain, tmp_path):
     model = _pieces_pdb(ubq_chain, tmp_path, mutate={45: "TRP"})
     with pytest.warns(UserWarning, match=r"TRP45 \(sequence: PHE\)"):
-        chain = merge_chains([model["A"], model["B"]], sequence=UBQ_SEQ)
+        chain = merge_chains(
+            [model["A"], model["B"]], sequence=UBQ_SEQ, on_mismatch="keep"
+        )
     assert chain[45].resname == "TRP"
     assert 45 not in {i for g in chain.gaps for i in g}
     assert chain.can_seq[44] == "W"
@@ -148,7 +156,7 @@ def test_mismatch_substituted_on_request(ubq_chain, tmp_path):
     model = _pieces_pdb(ubq_chain, tmp_path, mutate={45: "TRP"})
     with pytest.warns(UserWarning, match="replaced by the sequence's residue"):
         chain = merge_chains(
-            [model["A"], model["B"]], sequence=UBQ_SEQ, substitute_mismatches=True
+            [model["A"], model["B"]], sequence=UBQ_SEQ, on_mismatch="substitute"
         )
     assert chain[45].resname == "PHE"
     assert {a.get_id() for a in chain[45]} == {"N", "CA", "C", "O", "CB"}
@@ -176,10 +184,92 @@ def test_ambiguous_placement_raises(ubq_chain, tmp_path):
         renumber_by_sequence(piece, doubled)
 
 
-def test_renumber_rejects_nucleic_acids(load_structure):
-    chain = load_structure("1bna").models[0]["A"]
-    with pytest.raises(NotImplementedError):
-        renumber_by_sequence(chain, "CGCGAATTCGCG")
+@pytest.mark.parametrize("substitute, kept_name", [(True, "PHE"), (False, "TRP")])
+def test_substitute_mismatches_is_deprecated(
+    ubq_chain, tmp_path, substitute, kept_name
+):
+    model = _pieces_pdb(ubq_chain, tmp_path, mutate={45: "TRP"})
+    with pytest.warns(DeprecationWarning, match="on_mismatch"):
+        chain = merge_chains(
+            [model["A"], model["B"]],
+            sequence=UBQ_SEQ,
+            substitute_mismatches=substitute,
+        )
+    assert chain[45].resname == kept_name
+
+
+def test_positional_substitute_mismatches_still_works(ubq_chain):
+    """The deprecated argument keeps its old (fourth) position."""
+    with pytest.warns(DeprecationWarning):
+        chain = renumber_by_sequence(ubq_chain, UBQ_SEQ, 0.8, False)
+    assert str(chain.can_seq) == UBQ_SEQ
+
+
+def test_unknown_on_mismatch_is_rejected(ubq_chain):
+    with pytest.raises(ValueError, match="on_mismatch must be one of"):
+        renumber_by_sequence(ubq_chain, UBQ_SEQ, on_mismatch="ignore")
+
+
+def test_renumber_records_author_numbers(ubq_chain, tmp_path):
+    """The number each residue had in the file becomes its author_seq_id."""
+    model = _pieces_pdb(ubq_chain, tmp_path)
+    assert model["A"].child_list[0].author_seq_id is None
+    chain = _merged(model)
+    assert [(res.id[1], res.author_seq_id) for res in chain][:2] == [(1, 101), (2, 102)]
+    assert (chain[41].author_seq_id, chain[53].author_seq_id) == (41, 53)
+    # merge_chains alone records them too
+    merged = merge_chains([model["A"], model["B"]])
+    assert merged[31].author_seq_id == 41
+
+
+def test_renumber_keeps_the_parsers_author_numbers(load_structure):
+    """mmCIF residues already carry auth_seq_id; renumbering keeps it."""
+    chain = load_structure("1ubq", include_solvent=False).models[0]["A"]
+    before = {res.id[1]: res.author_seq_id for res in chain}
+    renumbered = renumber_by_sequence(chain, "GS" + UBQ_SEQ)
+    assert {res.id[1] - 2: res.author_seq_id for res in renumbered} == before
+
+
+def _dna_strand(load_structure, keep, offset=0):
+    """1BNA strand A (CGCGAATTCGCG) with only the residues in ``keep``,
+    renumbered by ``offset``."""
+    strand = load_structure("1bna").models[0]["A"]
+    for res in list(strand):
+        if res.id[1] not in keep:
+            strand.detach_child(res.id)
+    for res in sorted(strand, key=lambda r: -r.id[1]):
+        res.id = (res.id[0], res.id[1] + offset, res.id[2])
+    return strand
+
+
+def test_renumber_nucleic_acid_finds_the_gap(load_structure):
+    strand = _dna_strand(
+        load_structure, keep=[1, 2, 3, 4, 8, 9, 10, 11, 12], offset=200
+    )
+    chain = renumber_by_sequence(strand, "CGCGAATTCGCG")
+    assert chain.chain_type == "Polydeoxyribonucleotide"
+    assert [m["start"] for m in chain.sequence_mapping] == [1, 8]
+    assert chain.missing_res == [(5, "DA"), (6, "DA"), (7, "DT")]
+    assert [(r.id[1], r.author_seq_id) for r in chain][:2] == [(1, 1), (2, 2)]
+    assert str(chain.can_seq) == "CGCGAATTCGCG"
+
+
+def test_renumber_nucleic_acid_mismatch(load_structure):
+    strand = _dna_strand(load_structure, keep=range(1, 13))
+    with pytest.raises(ValueError, match=r"DC1 \(sequence: DG\)"):
+        renumber_by_sequence(strand, "GGCGAATTCGCG")
+    with pytest.warns(UserWarning, match=r"DC1 \(sequence: DG\)"):
+        kept = renumber_by_sequence(strand, "GGCGAATTCGCG", on_mismatch="keep")
+    assert kept.missing_res == [] and str(kept.can_seq)[0] == "C"
+    with pytest.raises(NotImplementedError, match="polypeptide chains only"):
+        renumber_by_sequence(strand, "GGCGAATTCGCG", on_mismatch="substitute")
+
+
+def test_renumber_nucleic_n_matches_anything(load_structure):
+    strand = _dna_strand(load_structure, keep=range(1, 13))
+    chain = renumber_by_sequence(strand, "NNCGCGAATTCGNG")
+    assert chain[3].resname == "DC" and chain[13].resname == "DC"
+    assert chain.missing_res == [(1, "DN"), (2, "DN")]
 
 
 # --- ChainLoopBuilder with a user template -------------------------------------

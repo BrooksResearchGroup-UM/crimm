@@ -102,6 +102,16 @@ def test_renumber_by_sequence_moves_the_alternatives():
     assert [resseq for resseq, _ in renumbered.missing_res] == [1, 2, 3, 4]
 
 
+def test_renumber_by_sequence_matches_any_alternative():
+    """Ser is the selected alternative, but Pro is in the sequence: a
+    heterogeneous position is not a mismatch."""
+    chain = _with_point_mutation()
+    chain[22].disordered_select("SER")
+    renumbered = renumber_by_sequence(chain, "GSHM" + CRN_SEQ)
+    assert renumbered.reported_res[25] == (26, "PRO")
+    assert renumbered.missing_res == [(1, "GLY"), (2, "SER"), (3, "HIS"), (4, "MET")]
+
+
 def test_merge_chains_moves_the_alternatives():
     chain = _with_point_mutation()
     # Number the input away from 1..N, so merge_chains has to renumber.
