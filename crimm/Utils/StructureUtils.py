@@ -512,10 +512,11 @@ def renumber_by_sequence(
     chain,
     sequence,
     min_identity=0.8,
-    on_mismatch="raise",
+    substitute_mismatches=None,
     bond_cutoff=None,
     new_chain_id=None,
-    substitute_mismatches=None,
+    *,
+    on_mismatch="raise",
 ):
     """Number a polymer chain by its sequence, so missing residues become gaps.
 
@@ -551,7 +552,8 @@ def renumber_by_sequence(
     min_identity : float
         Lowest fraction of identical residues for a piece to be placed.
     on_mismatch : {"raise", "keep", "substitute"}
-        What to do with residues that differ from the sequence (see above).
+        Keyword-only. What to do with residues that differ from the sequence
+        (see above).
     bond_cutoff : float, optional
         Largest link distance, in Å, still treated as a bond. Default 1.8 for
         a peptide (C-N) and 2.0 for a nucleic acid (O3'-P).

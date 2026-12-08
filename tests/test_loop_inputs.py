@@ -198,6 +198,13 @@ def test_substitute_mismatches_is_deprecated(
     assert chain[45].resname == kept_name
 
 
+def test_positional_substitute_mismatches_still_works(ubq_chain):
+    """The deprecated argument keeps its old (fourth) position."""
+    with pytest.warns(DeprecationWarning):
+        chain = renumber_by_sequence(ubq_chain, UBQ_SEQ, 0.8, False)
+    assert str(chain.can_seq) == UBQ_SEQ
+
+
 def test_unknown_on_mismatch_is_rejected(ubq_chain):
     with pytest.raises(ValueError, match="on_mismatch must be one of"):
         renumber_by_sequence(ubq_chain, UBQ_SEQ, on_mismatch="ignore")
