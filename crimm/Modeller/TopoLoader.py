@@ -185,22 +185,47 @@ def clear_atom_neighbors(entity):
         atom.neighbors = set()
 
 
+def topology_segments(chain) -> List[List[Residue]]:
+    """Return the chain's residues grouped by topology segment, in order.
+
+    A chain whose topology was generated with ``allow_segments=True`` and that
+    has missing residues is ``segmented``: each unbroken stretch is a segment
+    whose residues share one ``segid``, and no bond links two segments. Any
+    other chain is one segment.
+    """
+    residues = list(chain.residues)
+    if not getattr(chain, "segmented", False):
+        return [residues]
+    segments = []
+    for residue in residues:
+        if segments and segments[-1][-1].segid == residue.segid:
+            segments[-1].append(residue)
+        else:
+            segments.append([residue])
+    return segments
+
+
 def chain_trace_atom_neighbors(
     chain: PolymerChain, inter_res_bonding_atoms: Tuple[str], bond_type="single"
 ) -> List[Bond]:
     """Trace all bonds within the chain and add the atoms to each other's
-    neighbors list. Return a list of bonds within the chain."""
+    neighbors list. Return a list of bonds within the chain. Consecutive
+    residues of different segments of a segmented chain are not bonded."""
     end_atom, start_atom = inter_res_bonding_atoms
     # e.g. this would be C-N for peptide,
     # thus end_atom is C and start_atom is N
     chain.sort_residues()
     # Clearing neighbors is needed for patching and regenerating topology
     clear_atom_neighbors(chain)
+    segmented = getattr(chain, "segmented", False)
     all_bonds = []
     for i, cur_res in enumerate(chain.residues[:-1]):
         next_res = chain.residues[i + 1]
         bonds = residue_trace_atom_neigbors(cur_res)
         all_bonds.extend(bonds)
+        if segmented and cur_res.segid != next_res.segid:
+            # missing residues between two segments: no bond
+            continue
         # add inter-residue neigbors from peptide/nucleotide bond
 
         a1 = _find_atom_in_residue(cur_res, end_atom)
@@ -849,11 +874,16 @@ class ChainTopology(BaseTopology):
                 "if necessary."
             )
 
-        if not chain.is_continuous():
+        segmented = getattr(chain, "segmented", False)
+        if not segmented and not chain.is_continuous():
             raise ValueError(
                 "Cannot generate topology elements for a chain with "
                 f"discontinuous backbone! Missing residues: {chain.gaps}. Use "
-                "loop modeling tool to construct the missing residues first."
+                "loop modeling tool to construct the missing residues first, "
+                "or, for a protein chain, pass allow_segments=True to "
+                "TopologyGenerator.generate (or generate_model) to generate each "
+                "unbroken stretch as its own segment, with terminal patches at "
+                "its ends."
             )
 
         if chain.chain_type == "Polypeptide(L)":
@@ -864,10 +894,18 @@ class ChainTopology(BaseTopology):
             raise NotImplementedError("Chain type not supported!")
 
         self.bonds = chain_trace_atom_neighbors(chain, inter_res_bond)
-        seed_atom = self._find_seeding_atom()
-        self.angles, self.dihedrals, self._visited_atoms = _find_angles_and_dihedrals(
-            seed_atom, chain.residues
-        )
+        self.angles, self.dihedrals, self._visited_atoms = [], [], []
+        # A segmented chain is several bonded graphs: walk each one
+        for segment in topology_segments(chain):
+            seed_atom = next(
+                (a for res in segment for a in res.get_atoms() if a.neighbors), None
+            )
+            if seed_atom is None:
+                continue
+            angles, dihedrals, visited = _find_angles_and_dihedrals(seed_atom, segment)
+            self.angles.extend(angles)
+            self.dihedrals.extend(dihedrals)
+            self._visited_atoms.extend(visited)
         self.impropers = get_impropers(chain)
 
 
@@ -1835,6 +1873,7 @@ class TopologyGenerator:
         auto_correct_first_patch=True,
         preserve_ic=True,
         QUIET=False,
+        allow_segments=False,
     ):
         """Load topology definition into the chain and find any missing atoms.
         Argument:
@@ -1846,6 +1885,12 @@ class TopologyGenerator:
             coerce: if True, try to coerce the modified residue name to the canonical name
                     and load the canonical residue topology definition
             QUIET: if True, suppress all warnings
+            allow_segments: if True, a protein chain whose missing residues break
+                it is not rejected: each unbroken stretch becomes a segment with
+                ``first_patch`` and ``last_patch`` at its ends, no bond across the
+                gaps, and segid ``<chain id><n>`` on its residues (A1, A2, ...).
+                Default False: such a chain raises ValueError, and the missing
+                residues have to be built first (loop modeling).
 
         Raises ValueError if the chain has alternate locations; settle them first
         with ``crimm.Utils.StructureUtils.resolve_altlocs``.
@@ -1868,7 +1913,18 @@ class TopologyGenerator:
                 chain.undefined_res.append(residue)
         if (n_undefined := len(chain.undefined_res)) > 0 and not QUIET:
             warnings.warn(f"{n_undefined} residue(s) not defined in the chain!")
-        if first_patch is not None or last_patch is not None:
+        segments = self._assign_topology_segments(chain, allow_segments, QUIET=QUIET)
+        if chain.segmented:
+            for segment in segments:
+                self._patch_segment_termini(
+                    chain,
+                    segment,
+                    first_patch,
+                    last_patch,
+                    auto_correct_first_patch,
+                    QUIET=QUIET,
+                )
+        elif first_patch is not None or last_patch is not None:
             self.patch_termini(
                 chain, first_patch, last_patch, auto_correct_first_patch, QUIET=QUIET
             )
@@ -1887,6 +1943,79 @@ class TopologyGenerator:
         chain.topology = topology.load_chain(chain)
         self.cur_param.apply(chain.topology)
         return topology
+
+    @staticmethod
+    def _split_at_missing_residues(chain) -> List[List[Residue]]:
+        """Split the chain's residues (sorted) wherever residues reported in the
+        sequence are missing between two present ones. Missing terminal residues
+        do not split the chain."""
+        missing = {resseq for resseq, _ in chain.missing_res}
+        segments = []
+        for residue in chain.residues:
+            if segments:
+                prev_resseq = segments[-1][-1].id[1]
+                if any(k in missing for k in range(prev_resseq + 1, residue.id[1])):
+                    segments.append([residue])
+                    continue
+                segments[-1].append(residue)
+            else:
+                segments.append([residue])
+        return segments
+
+    def _assign_topology_segments(self, chain, allow_segments, QUIET=False):
+        """Mark the chain ``segmented`` and give each unbroken stretch its segid
+        when ``allow_segments`` is set and missing residues break a protein chain.
+        Return the segments, or None when the chain stays one piece."""
+        chain.segmented = False
+        if (
+            not allow_segments
+            or chain.chain_type != "Polypeptide(L)"
+            or chain.is_continuous()
+        ):
+            return None
+        segments = self._split_at_missing_residues(chain)
+        if len(segments) < 2:
+            return None
+        for i, segment in enumerate(segments, start=1):
+            for residue in segment:
+                residue.segid = f"{chain.id}{i}"
+        chain.segmented = True
+        if not QUIET:
+            spans = ", ".join(
+                f"{seg[0].segid} ({seg[0].id[1]}-{seg[-1].id[1]})" for seg in segments
+            )
+            warnings.warn(
+                f"Chain {chain.id} has missing residues {chain.gaps}; its topology "
+                f"is generated as {len(segments)} segments: {spans}."
+            )
+        return segments
+
+    def _patch_segment_termini(
+        self,
+        chain,
+        segment,
+        first: str,
+        last: str,
+        auto_correct_first_patch=True,
+        QUIET=False,
+    ):
+        """Patch the first and last residue of one segment of a segmented chain."""
+        first_res, last_res = segment[0], segment[-1]
+        if auto_correct_first_patch:
+            corrected_first = protein_n_term_patch_correction.get(
+                first_res.resname, first
+            )
+            if corrected_first != first and not QUIET:
+                warnings.warn(
+                    f"Corrected first patch from {first} to {corrected_first}"
+                    f" for the N-terminal residue {first_res.resname}"
+                    f" of segment {first_res.segid} in chain {chain.id}"
+                )
+            first = corrected_first
+        if first is not None:
+            self.patch_residue(first_res, first, patch_loc="NTER", QUIET=QUIET)
+        if last is not None:
+            self.patch_residue(last_res, last, patch_loc="CTER", QUIET=QUIET)
 
     def patch_termini(
         self,
@@ -2004,6 +2133,7 @@ class TopologyGenerator:
         preserve_ic=True,
         solvent_model="TIP3",
         QUIET=False,
+        allow_segments=False,
     ):
         """Generate topology for a organized model. Protein, nucleic acid, ion and solvent will
         be generated separately. If cgenff executable path is provided, cgenff will be used to
@@ -2030,6 +2160,9 @@ class TopologyGenerator:
             solvent_model: the solvent model to be used for the solvent molecules.
                 default is TIP3
             QUIET: if True, suppress all warnings
+            allow_segments: passed to ``generate`` for the protein chains: a chain
+                broken by missing residues is generated as segments A1, A2, ...
+                with terminal patches at each segment's ends. Default False.
 
         Raises ValueError, before changing anything, if any chain has alternate
         locations; settle them first with ``crimm.Utils.StructureUtils.resolve_altlocs``.
@@ -2049,6 +2182,7 @@ class TopologyGenerator:
                 auto_correct_first_patch=auto_correct_first_patch,
                 preserve_ic=preserve_ic,
                 QUIET=QUIET,
+                allow_segments=allow_segments,
             )
             if build_coords:
                 fix_chain(chain)

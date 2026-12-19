@@ -274,6 +274,16 @@ def load_chain(chain, hbuild=False, report=False, use_psf_crd=True, append=False
     str
         The segment ID used for this chain
     """
+    if getattr(chain, "segmented", False):
+        # generated with allow_segments=True: its residues carry their segids
+        if not use_psf_crd:
+            raise ValueError(
+                "A chain generated as segments (allow_segments=True) can only be "
+                "loaded with use_psf_crd=True."
+            )
+        _load_psf_crd(chain, append=append)
+        return chain.residues[0].segid
+
     if not chain.is_continuous():
         raise ValueError("Chain is not continuous! Fix the chain first!")
 

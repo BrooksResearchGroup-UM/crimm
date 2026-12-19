@@ -309,3 +309,99 @@ def test_ligand_topology_with_cgenff(organized_model, cgenff_path, tmp_path):
     charge = sum(atom.topo_definition.charge for atom in ligand_atoms)
     assert charge == pytest.approx(round(charge), abs=1e-4)
     assert os.listdir(tmp_path)
+
+
+GAP_RESIDUES = (30, 31, 32, 50)  # two gaps in 1UBQ: 30-32 and 50
+
+
+def _gapped_ubq(organized_model):
+    model = organized_model("1ubq")
+    chain = model.protein[0]
+    for residue in list(chain):
+        if residue.id[1] in GAP_RESIDUES:
+            chain.detach_child(residue.id)
+    return model, chain
+
+
+def test_broken_chain_is_refused_with_a_hint(organized_model):
+    model, _ = _gapped_ubq(organized_model)
+    with pytest.raises(ValueError, match="allow_segments=True"):
+        TopologyGenerator().generate_model(model, QUIET=True)
+
+
+def test_allow_segments_builds_each_stretch_as_a_segment(organized_model):
+    model, chain = _gapped_ubq(organized_model)
+    with pytest.warns(UserWarning, match="3 segments: A1 \\(1-29\\), A2 \\(33-49\\)"):
+        TopologyGenerator().generate_model(model, allow_segments=True)
+    assert chain.segmented
+    segids = {}
+    for residue in chain:
+        segids.setdefault(residue.segid, []).append(residue.id[1])
+    assert {k: (v[0], v[-1]) for k, v in segids.items()} == {
+        "A1": (1, 29),
+        "A2": (33, 49),
+        "A3": (51, 76),
+    }
+    # terminal patches at each segment's ends
+    for first, last in ((1, 29), (33, 49), (51, 76)):
+        assert {"CAY", "CY", "OY"} <= {a.name for a in chain[first]}  # ACE
+        assert {"NT", "CAT"} <= {a.name for a in chain[last]}  # CT3
+        # the caps are built bonded to their own residue
+        cy_n = chain[first]["CY"] - chain[first]["N"]
+        c_nt = chain[last]["C"] - chain[last]["NT"]
+        assert 1.2 < cy_n < 1.5 and 1.2 < c_nt < 1.5
+    topology = chain.topology
+    assert not [b for b in topology.bonds if b[0].parent.segid != b[1].parent.segid]
+    for term in ("angles", "dihedrals", "impropers"):
+        for element in getattr(topology, term):
+            assert len({atom.parent.segid for atom in element}) == 1, term
+    assert chain[33]["N"] not in chain[29]["C"].neighbors
+    # angles and dihedrals reach every segment
+    reached = {atom.parent.segid for angle in topology.angles for atom in angle}
+    assert reached == {"A1", "A2", "A3"}
+
+
+def test_allow_segments_matches_separate_chains(organized_model, tmp_path):
+    """A segmented chain has the same terms as its segments built one by one."""
+    from crimm.IO import read_psf
+    from crimm.IO.PSFWriter import write_psf
+
+    model, chain = _gapped_ubq(organized_model)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate(
+            chain, first_patch="ACE", last_patch="CT3", allow_segments=True, QUIET=True
+        )
+    write_psf(chain, str(tmp_path / "seg.psf"))
+    whole = read_psf(str(tmp_path / "seg.psf"))
+
+    counts = {"atoms": 0, "bonds": 0, "angles": 0, "dihedrals": 0, "impropers": 0}
+    for start, end in ((1, 29), (33, 49), (51, 76)):
+        part_model = organized_model("1ubq")
+        part = part_model.protein[0]
+        for residue in list(part):
+            if not start <= residue.id[1] <= end:
+                part.detach_child(residue.id)
+        part.truncate_missing_terminal()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            TopologyGenerator().generate(
+                part, first_patch="ACE", last_patch="CT3", QUIET=True
+            )
+        write_psf(part, str(tmp_path / f"{start}.psf"))
+        data = read_psf(str(tmp_path / f"{start}.psf"))
+        for key in counts:
+            counts[key] += len(getattr(data, key))
+    assert {key: len(getattr(whole, key)) for key in counts} == counts
+    assert len(whole.cmap) == 76 - len(GAP_RESIDUES) - 2 * 3
+
+
+def test_allow_segments_leaves_a_continuous_chain_alone(organized_model):
+    model = organized_model("1ubq")
+    chain = model.protein[0]
+    segid_before = chain.residues[0].segid
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, allow_segments=True, QUIET=True)
+    assert chain.segmented is False
+    assert chain.residues[0].segid == segid_before

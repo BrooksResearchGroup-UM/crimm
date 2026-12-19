@@ -476,6 +476,12 @@ class PSFWriter:
 
                 prev_res = residues[i - 1] if i > 0 else None
                 next_res = residues[i + 1] if i < len(residues) - 1 else None
+                if getattr(chain, "segmented", False):
+                    # no CMAP term reaches across the gap between two segments
+                    if prev_res is not None and prev_res.segid != res.segid:
+                        prev_res = None
+                    if next_res is not None and next_res.segid != res.segid:
+                        next_res = None
 
                 for dihedral1_names, dihedral2_names in res.cmap:
                     try:
