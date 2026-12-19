@@ -2019,8 +2019,6 @@ class TopologyGenerator:
     ):
         """Patch the first and last residue of one segment of a segmented chain."""
         first_res, last_res = segment[0], segment[-1]
-        if first_res is last_res and first is not None and last is not None:
-            self._check_single_residue_patches(first_res, first, last)
         if auto_correct_first_patch:
             corrected_first = _corrected_n_term_patch(first_res.resname, first)
             if corrected_first != first and not QUIET:
@@ -2030,6 +2028,9 @@ class TopologyGenerator:
                     f" of segment {first_res.segid} in chain {chain.id}"
                 )
             first = corrected_first
+        if first_res is last_res and first is not None and last is not None:
+            # after the correction: PRO's PROP fits CT3 where NTER does not
+            self._check_single_residue_patches(first_res, first, last)
         if first is not None:
             self.patch_residue(first_res, first, patch_loc="NTER", QUIET=QUIET)
         if last is not None:

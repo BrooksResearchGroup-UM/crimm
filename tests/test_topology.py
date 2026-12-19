@@ -471,3 +471,14 @@ def test_single_residue_segment_refuses_clashing_patches(organized_model):
             chain, first_patch="ACE", last_patch="CT3", allow_segments=True, QUIET=True
         )
     assert {"CAY", "CAT"} <= set(chain[31].topo_definition.atom_dict)
+
+
+def test_single_residue_pro_segment_checks_the_corrected_patch(organized_model):
+    """PRO 19 alone between gaps: NTER becomes PROP, which fits CT3 (Macroscope)."""
+    model, chain = _gapped(organized_model, "1ubq", {18, 20})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate(
+            chain, first_patch="NTER", last_patch="CT3", allow_segments=True, QUIET=True
+        )
+    assert {"HN1", "HN2", "CAT"} <= set(chain[19].topo_definition.atom_dict)
