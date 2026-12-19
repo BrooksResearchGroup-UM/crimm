@@ -405,3 +405,69 @@ def test_allow_segments_leaves_a_continuous_chain_alone(organized_model):
         TopologyGenerator().generate_model(model, allow_segments=True, QUIET=True)
     assert chain.segmented is False
     assert chain.residues[0].segid == segid_before
+
+
+def _gapped(organized_model, pdb_id, removed):
+    model = organized_model(pdb_id)
+    chain = model.protein[0]
+    for residue in list(chain):
+        if residue.id[1] in removed:
+            chain.detach_child(residue.id)
+    return model, chain
+
+
+def test_allow_segments_splits_after_an_isolated_residue(organized_model):
+    """Residue 1 alone before a gap: the peptide builder drops it, so the chain
+    looks continuous; segmentation goes by the reported gaps (Macroscope)."""
+    model, chain = _gapped(organized_model, "1ubq", {2, 3})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, allow_segments=True, QUIET=True)
+    assert chain.segmented
+    assert chain[1].segid == "A1" and chain[4].segid == "A2"
+    assert chain[4]["N"] not in chain[1]["C"].neighbors
+
+
+@pytest.mark.parametrize(
+    "first, resname, applied",
+    [
+        ("ACE", "PRO", "ACP"),
+        ("NTER", "PRO", "PROP"),
+        ("ACE", "GLY", "ACE"),
+        ("NTER", "GLY", "GLYP"),
+        (None, "GLY", None),
+    ],
+)
+def test_segment_n_term_correction_follows_the_request(
+    organized_model, first, resname, applied
+):
+    """1UBQ: PRO 19 and GLY 10 start a segment after a gap."""
+    start = {"PRO": 19, "GLY": 10}[resname]
+    model, chain = _gapped(organized_model, "1ubq", {start - 1})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate(
+            chain, first_patch=first, last_patch="CT3", allow_segments=True, QUIET=True
+        )
+    residue = chain[start]
+    assert residue.resname == resname
+    patched = residue.topo_definition.patch_with if applied else None
+    if applied is None:
+        assert getattr(residue.topo_definition, "patch_loc", None) != "NTER"
+    else:
+        assert patched == applied
+
+
+def test_single_residue_segment_refuses_clashing_patches(organized_model):
+    model, chain = _gapped(organized_model, "1ubq", {30, 32})
+    with pytest.raises(ValueError, match="cannot take both NTER and CT3"):
+        TopologyGenerator().generate(
+            chain, first_patch="NTER", last_patch="CT3", allow_segments=True, QUIET=True
+        )
+    model, chain = _gapped(organized_model, "1ubq", {30, 32})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate(
+            chain, first_patch="ACE", last_patch="CT3", allow_segments=True, QUIET=True
+        )
+    assert {"CAY", "CAT"} <= set(chain[31].topo_definition.atom_dict)

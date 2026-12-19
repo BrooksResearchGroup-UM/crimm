@@ -185,6 +185,25 @@ def clear_atom_neighbors(entity):
         atom.neighbors = set()
 
 
+# N-terminal patch PRO and GLY take in place of the one requested, from the
+# CHARMM36m RTF (the same table #198 puts in protein_n_term_patch_correction)
+_N_TERM_CORRECTION_BY_PATCH = {
+    "PRO": {"NTER": "PROP", "ACE": "ACP", "ACED": "ACPD"},
+    "GLY": {"NTER": "GLYP", "NNEU": "NGNE"},
+}
+
+
+def _corrected_n_term_patch(resname, first):
+    """The N-terminal patch for a segment starting with ``resname`` when ``first``
+    is requested. No patch requested stays no patch."""
+    if first is None:
+        return None
+    table = protein_n_term_patch_correction.get(resname)
+    if isinstance(table, dict):
+        return table.get(first, first)
+    return _N_TERM_CORRECTION_BY_PATCH.get(resname, {}).get(first, first)
+
+
 def topology_segments(chain) -> List[List[Residue]]:
     """Return the chain's residues grouped by topology segment, in order.
 
@@ -1967,12 +1986,11 @@ class TopologyGenerator:
         when ``allow_segments`` is set and missing residues break a protein chain.
         Return the segments, or None when the chain stays one piece."""
         chain.segmented = False
-        if (
-            not allow_segments
-            or chain.chain_type != "Polypeptide(L)"
-            or chain.is_continuous()
-        ):
+        if not allow_segments or chain.chain_type != "Polypeptide(L)":
             return None
+        # From the reported gaps, not is_continuous(): Biopython's peptide
+        # builder drops an isolated residue, so a chain broken next to one can
+        # look continuous.
         segments = self._split_at_missing_residues(chain)
         if len(segments) < 2:
             return None
@@ -2001,10 +2019,10 @@ class TopologyGenerator:
     ):
         """Patch the first and last residue of one segment of a segmented chain."""
         first_res, last_res = segment[0], segment[-1]
+        if first_res is last_res and first is not None and last is not None:
+            self._check_single_residue_patches(first_res, first, last)
         if auto_correct_first_patch:
-            corrected_first = protein_n_term_patch_correction.get(
-                first_res.resname, first
-            )
+            corrected_first = _corrected_n_term_patch(first_res.resname, first)
             if corrected_first != first and not QUIET:
                 warnings.warn(
                     f"Corrected first patch from {first} to {corrected_first}"
@@ -2016,6 +2034,25 @@ class TopologyGenerator:
             self.patch_residue(first_res, first, patch_loc="NTER", QUIET=QUIET)
         if last is not None:
             self.patch_residue(last_res, last, patch_loc="CTER", QUIET=QUIET)
+
+    def _check_single_residue_patches(self, residue, first, last):
+        """A segment of one residue takes both terminal patches. Refuse a pair
+        that adds atoms of the same name (NTER and CT3 both add HT1-HT3): the
+        second would redefine the first's atoms."""
+        container = next(
+            (c for c in self.res_def_dict.values() if residue.resname in c), None
+        )
+        if container is None or first not in container or last not in container:
+            return
+        shared = set(container[first].atom_dict) & set(container[last].atom_dict)
+        shared -= set(residue.topo_definition.atom_dict)
+        if shared:
+            raise ValueError(
+                f"Segment {residue.segid} is the single residue "
+                f"{residue.resname} {residue.id[1]}, which cannot take both {first} "
+                f"and {last}: both add {sorted(shared)}. Use other terminal patches "
+                "(e.g. ACE with CT3), or remove the residue."
+            )
 
     def patch_termini(
         self,
