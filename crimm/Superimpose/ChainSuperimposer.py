@@ -6,8 +6,22 @@ from Bio.PDB import Superimposer
 
 from crimm.StructEntities.Chain import PolymerChain
 
-
 ##TODO(#70): Refactor this!! Add examples to docstrings
+
+
+def set_internal_open_gap_score(aligner, score):
+    """Set the score for opening an internal gap in either sequence.
+
+    Biopython 1.88 renamed ``target_internal_open_gap_score`` and
+    ``query_internal_open_gap_score`` (removed in 1.89); ``open_internal_gap_score``
+    sets both. Older releases call it ``internal_open_gap_score``.
+    """
+    if hasattr(aligner, "open_internal_gap_score"):
+        aligner.open_internal_gap_score = score
+    else:
+        aligner.internal_open_gap_score = score
+
+
 class ChainSuperimposer(Superimposer):
     """Superimpose two chains using their canonical sequences if available
     or align them first to find the common segments. The superposition can be
@@ -37,8 +51,7 @@ class ChainSuperimposer(Superimposer):
         self.mov_chain: PolymerChain = None
         self.aligner = PairwiseAligner()
         # We don't want highly fragmented alignments
-        self.aligner.target_internal_open_gap_score = -100
-        self.aligner.query_internal_open_gap_score = -100
+        set_internal_open_gap_score(self.aligner, -100)
         self.alignments = None
         self.ref_ranges, self.mov_ranges = None, None
 
@@ -107,8 +120,7 @@ class ChainSuperimposer(Superimposer):
         # We don't want highly fragmented alignments. Gap opening is only allowed
         # in the middle of the sequence when 20% or more of the sequence length
         # is aligned as a result of that
-        self.aligner.target_internal_open_gap_score = -(seq_len // 5)
-        self.aligner.query_internal_open_gap_score = -(seq_len // 5)
+        set_internal_open_gap_score(self.aligner, -(seq_len // 5))
 
         ref_res, mov_res = self.get_matching_res(ref_chain, mov_chain)
 
