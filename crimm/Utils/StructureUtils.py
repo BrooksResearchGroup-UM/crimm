@@ -124,7 +124,15 @@ def polymer_chain_id_to_charmm_segid(chain_type: str, chain_id: str) -> str:
 
 
 def polymer_chain_to_charmm_segid(chain) -> str:
-    """Return the CHARMM SEGID for a polymer chain object."""
+    """Return the CHARMM SEGID for a polymer chain object.
+
+    The segid the chain's residues already share (assigned at topology
+    generation, ``<chain id>1``) wins; otherwise one is derived from the chain
+    type and id (PROA, DNAA, ...).
+    """
+    segids = {(getattr(res, "segid", None) or "").strip() for res in chain}
+    if len(segids) == 1 and (segid := segids.pop()):
+        return segid
     return polymer_chain_id_to_charmm_segid(chain.chain_type, chain.id)
 
 

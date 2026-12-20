@@ -399,12 +399,39 @@ def test_allow_segments_matches_separate_chains(organized_model, tmp_path):
 def test_allow_segments_leaves_a_continuous_chain_alone(organized_model):
     model = organized_model("1ubq")
     chain = model.protein[0]
-    segid_before = chain.residues[0].segid
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         TopologyGenerator().generate_model(model, allow_segments=True, QUIET=True)
     assert chain.segmented is False
-    assert chain.residues[0].segid == segid_before
+    assert {res.segid for res in chain} == {"PA1"}
+
+
+@pytest.mark.parametrize("pdb_id", ["1ubq", "3ptb"])
+def test_topology_generation_assigns_chain_segids(organized_model, pdb_id):
+    """Every chain gets <type letter><chain id>1 once its topology is generated: protein,
+    ions and water (ligands need CGenFF and are covered by its tests)."""
+    model = organized_model(pdb_id)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True)
+    prefix = {"Polypeptide(L)": "P", "Ion": "I", "Solvent": "S"}
+    chains = model.protein + model.ion + model.solvent
+    assert {c.chain_type for c in chains} >= {"Polypeptide(L)", "Solvent"}
+    for chain in chains:
+        expected = f"{prefix[chain.chain_type]}{chain.id}1"
+        assert {res.segid for res in chain} == {expected}, chain.chain_type
+
+
+def test_generated_segids_are_written(organized_model, tmp_path):
+    from crimm.IO import read_psf
+    from crimm.IO.PSFWriter import write_psf
+
+    model = organized_model("1ubq")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True)
+        write_psf(model, str(tmp_path / "m.psf"))
+    assert {a.segid for a in read_psf(str(tmp_path / "m.psf")).atoms} == {"PA1", "SB1"}
 
 
 def _gapped(organized_model, pdb_id, removed):
@@ -528,3 +555,11 @@ def test_allow_segments_refuses_a_digit_chain_id(organized_model):
         TopologyGenerator().generate(
             chain, first_patch="ACE", last_patch="CT3", allow_segments=True, QUIET=True
         )
+
+
+def test_generate_model_checks_segids_before_changing_anything(organized_model):
+    model = organized_model("1ubq")
+    model.solvent[0].id = "B2"
+    with pytest.raises(ValueError, match="ends in a digit"):
+        TopologyGenerator().generate_model(model, QUIET=True)
+    assert model.protein[0].topology is None

@@ -196,3 +196,14 @@ def test_empty_model_is_rejected(prepared_model):
     model.remove_chains([chain.id for chain in list(model)])
     with pytest.raises(ValueError):
         Solvator(model).solvate()
+
+
+def test_added_water_and_ions_keep_solvator_segids(solvated_cube):
+    """Solvator's chains are named WA1 and IA1, without a type letter; the
+    model's own chains carry theirs (PA1, SB1)."""
+    model, solvator, water_chains = solvated_cube
+    solvator.add_ions(concentration=0.15)
+    segids = {chain.id: {res.segid for res in chain} for chain in model}
+    assert segids["WA"] == {"WA1"}
+    assert segids["IA"] == {"IA1"}
+    assert segids["A"] == {"PA1"}

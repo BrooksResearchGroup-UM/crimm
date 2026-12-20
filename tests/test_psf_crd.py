@@ -69,7 +69,7 @@ def test_psf_and_crd_have_the_same_atoms(written, pdb_id):
 
 def test_psf_segids(written):
     _, psf_path, _ = written("1ubq")
-    assert {atom.segid for atom in read_psf(psf_path).atoms} == {"PROA", "SOLV"}
+    assert {atom.segid for atom in read_psf(psf_path).atoms} == {"PA1", "SB1"}
 
 
 def test_protein_psf_has_one_cmap_per_residue(written):
