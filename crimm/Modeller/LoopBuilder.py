@@ -9,7 +9,10 @@ from Bio.Seq import Seq
 from crimm.Fetchers import fetch_alphafold, fetch_rcsb, uniprot_id_query
 from crimm.Modeller.TopoLoader import ResidueTopologySet
 from crimm.StructEntities.Chain import PolymerChain
-from crimm.Superimpose.ChainSuperimposer import ChainSuperimposer
+from crimm.Superimpose.ChainSuperimposer import (
+    ChainSuperimposer,
+    set_internal_open_gap_score,
+)
 
 
 def find_gaps_within_range(gaps, segment):
@@ -30,8 +33,7 @@ def find_gaps_range_overlap(gaps, segment):
 
 def find_segment_offsets(chainA_seq, chainB_seq):
     aligner = PairwiseAligner()
-    aligner.target_internal_open_gap_score = -100
-    aligner.query_internal_open_gap_score = -100
+    set_internal_open_gap_score(aligner, -100)
     align = aligner.align(chainA_seq, chainB_seq)[0]
     chainA_aligned, chainB_aligned = align.aligned + 1  # resseq is 1-indexed
     offsets = (chainB_aligned - chainA_aligned)[:, 0]
