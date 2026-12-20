@@ -101,10 +101,11 @@ def get_coord_from_improper_ic(i_coord, j_coord, k_coord, phi, t_jkl, r_kl):
     return l_coord
 
 
-def find_build_seq(topo_def, missing_atoms, missing_hydrogens):
+def find_build_seq(topo_def, missing_atoms, missing_hydrogens, lookup_dict=None):
     missing_atoms = list(missing_atoms)
     missing_hydrogens = list(missing_hydrogens)
-    lookup_dict = topo_def.atom_lookup_dict
+    if lookup_dict is None:
+        lookup_dict = topo_def.atom_lookup_dict
     heavy_build_seq = _find_build_seq(
         OrderedDict({k: lookup_dict[k] for k in missing_atoms}),
         missing_atoms,
@@ -212,6 +213,10 @@ class ResidueFixer:
         self.coord_dict = None
         self.res_type = None
         self.nei_atom_names = None
+        # IC tables used to build: the residue's own, plus, when it cannot be
+        # built from those, the previous residue's ICs that reach into it
+        self.ic_dicts = None
+        self.lookup_dict = None
 
     @property
     def residue(self):
@@ -278,6 +283,20 @@ class ResidueFixer:
             )
             return
 
+        absent = [
+            name
+            for name in self.nei_atom_names
+            if name[1:] not in (next_res if name.startswith("+") else prev_res)
+        ]
+        if absent:
+            # e.g. 1E66 Ala536 has only its N, so Leu535 finds no +CA
+            warnings.warn(
+                f"Neighbor backbone atoms {absent} of residue {residue.resname} "
+                f"{resseq} are missing from the structure! The temporary backbone "
+                "atoms of the neighbor residues will be calculated as place holders."
+            )
+            return
+
         neighbor_coord_dict = self._get_neighbor_atom_coord(
             self.nei_atom_names, prev_res, next_res
         )
@@ -328,9 +347,73 @@ class ResidueFixer:
             residue.missing_atoms.update(nei_atom_dict)
         else:
             self.coord_dict.update(neighbor_coord_dict)
-        self.heavy_build_sequence, self.hydrogen_build_sequence = find_build_seq(
-            self.topo_def, self.missing_atoms, self.missing_hydrogens
-        )
+        self.ic_dicts = self.topo_def.ic
+        self.lookup_dict = self.topo_def.atom_lookup_dict
+        try:
+            self.heavy_build_sequence, self.hydrogen_build_sequence = find_build_seq(
+                self.topo_def, self.missing_atoms, self.missing_hydrogens
+            )
+        except ValueError:
+            # e.g. 1E66 Ala536 has only its N: its own ICs need CA or C to place
+            # anything. The previous residue's IC CA-C-+N-+CA places CA from the
+            # previous residue's backbone, as CHARMM's IC BUILD does.
+            if not self._add_previous_residue_ics():
+                raise
+            self.heavy_build_sequence, self.hydrogen_build_sequence = find_build_seq(
+                self.topo_def,
+                self.missing_atoms,
+                self.missing_hydrogens,
+                lookup_dict=self.lookup_dict,
+            )
+
+    def _previous_residue(self):
+        """The residue right before the loaded one in its chain, or None."""
+        residue = self._res
+        chain = residue.parent
+        if chain is None:
+            return None
+        list_idx = chain.child_list.index(residue)
+        if list_idx == 0:
+            return None
+        prev_res = chain.child_list[list_idx - 1]
+        if prev_res.id[1] + 1 != residue.id[1] or prev_res.topo_definition is None:
+            return None
+        return prev_res
+
+    def _add_previous_residue_ics(self):
+        """Add the previous residue's ICs that name atoms of this residue (``+N``,
+        ``+CA``), renamed to this residue's frame (``CA`` -> ``-CA``, ``+CA`` ->
+        ``CA``), and the previous residue's coordinates they use. Return whether
+        anything was added."""
+        prev_res = self._previous_residue()
+        if prev_res is None:
+            return False
+        ic_dicts = dict(self.ic_dicts)
+        lookup_dict = {k: list(v) for k, v in self.lookup_dict.items()}
+        added = False
+        for key, params in prev_res.topo_definition.ic.items():
+            if not any(name.startswith("+") for name in key):
+                continue
+            if any(name.startswith("-") or name == "BLNK" for name in key):
+                continue
+            new_key = tuple(
+                name[1:] if name.startswith("+") else f"-{name}" for name in key
+            )
+            prev_names = [name[1:] for name in new_key if name.startswith("-")]
+            if not all(name in prev_res for name in prev_names):
+                continue
+            for name in prev_names:
+                self.coord_dict[f"-{name}"] = prev_res[name].coord
+                # a real neighbor atom, not a place holder to build
+                self.missing_atoms.pop(f"-{name}", None)
+            ic_dicts[new_key] = params
+            for name in (new_key[0], new_key[3]):
+                if not name.startswith("-"):
+                    lookup_dict.setdefault(name, []).append(new_key)
+            added = True
+        if added:
+            self.ic_dicts, self.lookup_dict = ic_dicts, lookup_dict
+        return added
 
     @property
     def missing_atoms(self):
@@ -366,12 +449,15 @@ class ResidueFixer:
             ):
                 self._res.missing_hydrogens[atom_def.name] = atom_def.create_new_atom()
         self.heavy_build_sequence, self.hydrogen_build_sequence = find_build_seq(
-            self.topo_def, self.missing_atoms, self.missing_hydrogens
+            self.topo_def,
+            self.missing_atoms,
+            self.missing_hydrogens,
+            lookup_dict=self.lookup_dict,
         )
 
     def _build_atoms(self, build_sequence, missing_atoms: dict):
         computed_atom_names = find_coords_by_ic(
-            build_sequence, self.topo_def.ic, self.coord_dict
+            build_sequence, self.ic_dicts, self.coord_dict
         )
         built_atoms = []
         for atom_name in computed_atom_names:
