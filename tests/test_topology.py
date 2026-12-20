@@ -331,16 +331,16 @@ def test_broken_chain_is_refused_with_a_hint(organized_model):
 
 def test_allow_segments_builds_each_stretch_as_a_segment(organized_model):
     model, chain = _gapped_ubq(organized_model)
-    with pytest.warns(UserWarning, match="3 segments: A1 \\(1-29\\), A2 \\(33-49\\)"):
+    with pytest.warns(UserWarning, match="3 segments: PA1 \\(1-29\\), PA2 \\(33-49\\)"):
         TopologyGenerator().generate_model(model, allow_segments=True)
     assert chain.segmented
     segids = {}
     for residue in chain:
         segids.setdefault(residue.segid, []).append(residue.id[1])
     assert {k: (v[0], v[-1]) for k, v in segids.items()} == {
-        "A1": (1, 29),
-        "A2": (33, 49),
-        "A3": (51, 76),
+        "PA1": (1, 29),
+        "PA2": (33, 49),
+        "PA3": (51, 76),
     }
     # terminal patches at each segment's ends
     for first, last in ((1, 29), (33, 49), (51, 76)):
@@ -358,7 +358,7 @@ def test_allow_segments_builds_each_stretch_as_a_segment(organized_model):
     assert chain[33]["N"] not in chain[29]["C"].neighbors
     # angles and dihedrals reach every segment
     reached = {atom.parent.segid for angle in topology.angles for atom in angle}
-    assert reached == {"A1", "A2", "A3"}
+    assert reached == {"PA1", "PA2", "PA3"}
 
 
 def test_allow_segments_matches_separate_chains(organized_model, tmp_path):
@@ -424,7 +424,7 @@ def test_allow_segments_splits_after_an_isolated_residue(organized_model):
         warnings.simplefilter("ignore")
         TopologyGenerator().generate_model(model, allow_segments=True, QUIET=True)
     assert chain.segmented
-    assert chain[1].segid == "A1" and chain[4].segid == "A2"
+    assert chain[1].segid == "PA1" and chain[4].segid == "PA2"
     assert chain[4]["N"] not in chain[1]["C"].neighbors
 
 
@@ -482,3 +482,49 @@ def test_single_residue_pro_segment_checks_the_corrected_patch(organized_model):
             chain, first_patch="NTER", last_patch="CT3", allow_segments=True, QUIET=True
         )
     assert {"HN1", "HN2", "CAT"} <= set(chain[19].topo_definition.atom_dict)
+
+
+@pytest.mark.parametrize(
+    "chain_type, source, chain_id, segid",
+    [
+        ("Polypeptide(L)", None, "A", "PA1"),
+        ("Polydeoxyribonucleotide", None, "B", "NB1"),
+        ("Polyribonucleotide", None, "AB", "NAB1"),
+        ("Ligand", None, "C", "LC1"),
+        ("CoSolvent", None, "D", "LD1"),
+        ("Solvent", None, "E", "SE1"),
+        ("Ion", None, "F", "IF1"),
+        ("Solvent", "generated", "WA", "WA1"),  # Solvator
+        ("Ion", "generated", "IA", "IA1"),
+    ],
+)
+def test_chain_segid_convention(chain_type, source, chain_id, segid):
+    from crimm.Modeller.TopoLoader import chain_segid
+
+    chain = SimpleNamespace(id=chain_id, chain_type=chain_type, source=source)
+    assert chain_segid(chain) == segid
+
+
+@pytest.mark.parametrize(
+    "chain_id, number, match",
+    [
+        ("A1", 1, "ends in a digit"),
+        ("AB", 10, "longer than 4"),
+        ("ABCD", 1, "longer than 4"),
+    ],
+)
+def test_chain_segid_refuses_ambiguous_or_long_ids(chain_id, number, match):
+    from crimm.Modeller.TopoLoader import chain_segid
+
+    chain = SimpleNamespace(id=chain_id, chain_type="Polypeptide(L)", source=None)
+    with pytest.raises(ValueError, match=match):
+        chain_segid(chain, number)
+
+
+def test_allow_segments_refuses_a_digit_chain_id(organized_model):
+    model, chain = _gapped_ubq(organized_model)
+    chain.id = "A1"
+    with pytest.raises(ValueError, match="ends in a digit"):
+        TopologyGenerator().generate(
+            chain, first_patch="ACE", last_patch="CT3", allow_segments=True, QUIET=True
+        )

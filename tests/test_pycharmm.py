@@ -212,7 +212,7 @@ def _renumber_keys(keyed_psf, offsets):
 
 def test_segmented_chain_matches_charmm_generated(fresh_charmm, tmp_path):
     """1UBQ with residues 30-32 and 50 removed, generated with allow_segments: the
-    PSF and energy match CHARMM generating segments A1, A2 and A3 itself."""
+    PSF and energy match CHARMM generating segments PA1, PA2 and PA3 itself."""
     import pycharmm.coor as coor
     import pycharmm.generate as generate
     import pycharmm.psf as psf
@@ -236,7 +236,7 @@ def test_segmented_chain_matches_charmm_generated(fresh_charmm, tmp_path):
     segments = {}
     for residue in chain:
         segments.setdefault(residue.segid, []).append(residue)
-    assert list(segments) == ["A1", "A2", "A3"]
+    assert list(segments) == ["PA1", "PA2", "PA3"]
     for segid, residues in segments.items():
         read.sequence_string(" ".join(r.topo_definition.resname for r in residues))
         generate.new_segment(

@@ -204,6 +204,50 @@ def _corrected_n_term_patch(resname, first):
     return _N_TERM_CORRECTION_BY_PATCH.get(resname, {}).get(first, first)
 
 
+# First letter of a segid: the kind of chain, so a CHARMM user can tell the
+# segments apart in the console output. Any other heterogen chain (ligand,
+# co-solvent, glycan, ...) is L.
+_SEGID_PREFIX = {
+    "Polypeptide(L)": "P",
+    "Polyribonucleotide": "N",
+    "Polydeoxyribonucleotide": "N",
+    "Solvent": "S",
+    "Ion": "I",
+}
+_MAX_SEGID_LENGTH = 4  # CHARMM's standard PSF/CRD and PDB formats
+
+
+def chain_segid(chain, segment_number=1) -> str:
+    """Return the segid of segment ``segment_number`` of a chain: a letter for
+    the chain type (P protein, N nucleic acid, L ligand, S solvent, I ion), the
+    chain id, and the segment number, e.g. PA1, PA2, SB1. Chains that
+    ``Solvator`` adds (``source == "generated"``) take no type letter: WA1, IA1.
+
+    Raises ValueError for a chain id that ends in a digit (``A1`` segment 1 would
+    be read as ``A`` segment 11) or a segid longer than 4 characters.
+    """
+    chain_id = str(chain.id)
+    if getattr(chain, "source", None) == "generated":
+        prefix = ""
+    else:
+        prefix = _SEGID_PREFIX.get(getattr(chain, "chain_type", None), "L")
+    if chain_id[-1:].isdigit():
+        raise ValueError(
+            f"Chain id {chain_id!r} ends in a digit, so its segids would be "
+            "ambiguous (A1 segment 1 and A segment 11 are both ...A11). Rename "
+            "the chain, e.g. with crimm.Utils.StructureUtils.rename_chains_by_order."
+        )
+    segid = f"{prefix}{chain_id}{segment_number}"
+    if len(segid) > _MAX_SEGID_LENGTH:
+        raise ValueError(
+            f"Segid {segid!r} for chain {chain_id!r} is longer than "
+            f"{_MAX_SEGID_LENGTH} characters, which CHARMM's standard formats "
+            "cannot hold. Use a shorter chain id (e.g. "
+            "crimm.Utils.StructureUtils.rename_chains_by_order)."
+        )
+    return segid
+
+
 def topology_segments(chain) -> List[List[Residue]]:
     """Return the chain's residues grouped by topology segment, in order.
 
@@ -1907,7 +1951,7 @@ class TopologyGenerator:
             allow_segments: if True, a protein chain whose missing residues break
                 it is not rejected: each unbroken stretch becomes a segment with
                 ``first_patch`` and ``last_patch`` at its ends, no bond across the
-                gaps, and segid ``<chain id><n>`` on its residues (A1, A2, ...).
+                gaps, and segid ``P<chain id><n>`` on its residues (PA1, PA2, ...).
                 Default False: such a chain raises ValueError, and the missing
                 residues have to be built first (loop modeling).
 
@@ -1994,9 +2038,10 @@ class TopologyGenerator:
         segments = self._split_at_missing_residues(chain)
         if len(segments) < 2:
             return None
-        for i, segment in enumerate(segments, start=1):
+        segids = [chain_segid(chain, i) for i in range(1, len(segments) + 1)]
+        for segid, segment in zip(segids, segments):
             for residue in segment:
-                residue.segid = f"{chain.id}{i}"
+                residue.segid = segid
         chain.segmented = True
         if not QUIET:
             spans = ", ".join(
@@ -2199,7 +2244,7 @@ class TopologyGenerator:
                 default is TIP3
             QUIET: if True, suppress all warnings
             allow_segments: passed to ``generate`` for the protein chains: a chain
-                broken by missing residues is generated as segments A1, A2, ...
+                broken by missing residues is generated as segments PA1, PA2, ...
                 with terminal patches at each segment's ends. Default False.
 
         Raises ValueError, before changing anything, if any chain has alternate
