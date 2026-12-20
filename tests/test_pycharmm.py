@@ -192,6 +192,68 @@ def test_energy_matches_charmm_generated(fresh_charmm, tmp_path, pdb_id, last_pa
         assert from_crimm[term] == pytest.approx(generated[term], abs=1e-3), term
 
 
+def _renumber_keys(keyed_psf, offsets):
+    """Shift the resid of every (segid, resid, atom) key by ``-offsets[segid]``."""
+
+    def key(k):
+        segid, resid, name = k
+        return (segid, str(int(resid) - offsets.get(segid, 0)), name)
+
+    out = {"atoms": {key(k): v for k, v in keyed_psf["atoms"].items()}}
+    for name in ("bonds", "angles", "dihedrals", "impropers"):
+        out[name] = Counter()
+        for term, n in keyed_psf[name].items():
+            new = tuple(key(k) for k in term)
+            if name != "impropers":  # symmetric terms: same canonical order as keyed
+                new = min(new, new[::-1])
+            out[name][new] += n
+    return out
+
+
+def test_segmented_chain_matches_charmm_generated(fresh_charmm, tmp_path):
+    """1UBQ with residues 30-32 and 50 removed, generated with allow_segments: the
+    PSF and energy match CHARMM generating segments PA1, PA2 and PA3 itself."""
+    import pycharmm.coor as coor
+    import pycharmm.generate as generate
+    import pycharmm.psf as psf
+    import pycharmm.read as read
+
+    model = OrganizedModel(parse_structure("1ubq", include_solvent=False).models[0])
+    chain = model.protein[0]
+    for residue in list(chain):
+        if residue.id[1] in (30, 31, 32, 50):
+            chain.detach_child(residue.id)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, allow_segments=True, QUIET=True)
+    load(fresh_charmm, model)
+    from_crimm = charmm_psf(tmp_path / "from_crimm.psf")
+    crimm_energy = energy_terms()
+
+    crd_path = str(tmp_path / "model.crd")
+    write_crd(model, crd_path)
+    psf.delete_atoms()
+    segments = {}
+    for residue in chain:
+        segments.setdefault(residue.segid, []).append(residue)
+    assert list(segments) == ["PA1", "PA2", "PA3"]
+    for segid, residues in segments.items():
+        read.sequence_string(" ".join(r.topo_definition.resname for r in residues))
+        generate.new_segment(
+            seg_name=segid, first_patch="ACE", last_patch="CT3", setup_ic=True
+        )
+    read.coor_card(crd_path)
+    assert np.abs(coor.get_positions().to_numpy()).max() < 9999.0
+    # CHARMM numbers each generated segment's residues from 1; crimm keeps the
+    # chain's numbers (A2 starts at 33). Compare by position in the segment.
+    starts = {segid: residues[0].id[1] - 1 for segid, residues in segments.items()}
+    from_crimm = _renumber_keys(from_crimm, starts)
+    assert_same_psf(from_crimm, charmm_psf(tmp_path / "generated.psf"))
+    generated = energy_terms()
+    for term in ENERGY_TERMS:
+        assert crimm_energy[term] == pytest.approx(generated[term], abs=1e-3), term
+
+
 @pytest.mark.parametrize(
     "last_patch, charge",
     [(None, -22.0), ("3PHO", -24.0)],  # None: the default, 3TER
