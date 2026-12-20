@@ -718,12 +718,22 @@ def _load_chain(
         pcm.lingo.charmm_script("hbuild sele type H* end")
 
 
+def _residue_segid(chain, resseq):
+    """Segid of one residue of the chain: a chain generated as segments has one
+    segid per segment."""
+    if resseq in chain:
+        segid = (getattr(chain[resseq], "segid", None) or "").strip()
+        if segid:
+            return segid
+    return polymer_chain_to_charmm_segid(chain)
+
+
 def patch_disu_from_model(model):
     """Patch disulfide bonds found in a model object."""
     if "disulf" in model.connect_dict:
         for res1, res2 in model.connect_dict["disulf"]:
-            seg1 = polymer_chain_to_charmm_segid(model[res1["chain"]])
-            seg2 = polymer_chain_to_charmm_segid(model[res2["chain"]])
+            seg1 = _residue_segid(model[res1["chain"]], res1["resseq"])
+            seg2 = _residue_segid(model[res2["chain"]], res2["resseq"])
             seq1, seq2 = res1["resseq"], res2["resseq"]
             patch_arg = f"{seg1} {seq1} {seg2} {seq2}"
             print("[Excuting CHARMM Command] patch DISU", patch_arg)

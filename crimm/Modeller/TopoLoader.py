@@ -268,6 +268,18 @@ def topology_segments(chain) -> List[List[Residue]]:
     return segments
 
 
+def assign_chain_segids(chain) -> None:
+    """Give the chain's residues their segid once its topology is generated:
+    one segment per chain, named by :func:`chain_segid` (PA1, SB1, LC1, ...).
+    A chain generated as several segments (``allow_segments=True``) already has
+    one segid per segment and is left alone."""
+    if getattr(chain, "segmented", False):
+        return
+    segid = chain_segid(chain, 1)
+    for residue in chain:
+        residue.segid = segid
+
+
 def chain_trace_atom_neighbors(
     chain: PolymerChain, inter_res_bonding_atoms: Tuple[str], bond_type="single"
 ) -> List[Bond]:
@@ -1819,6 +1831,9 @@ class TopologyGenerator:
         assigning topology definitions.
         """
         require_single_locations(solvent)
+        chain_segid(
+            solvent
+        )  # raises before anything changes if the id cannot name a segid
         solvent.undefined_res = []
         self._load_residue_definitions("Solvent", preserve=False)
         if solvent_model not in self.cur_defs:
@@ -1858,6 +1873,7 @@ class TopologyGenerator:
         topology = HeterogenTopology()
         solvent.topology = topology.load_chain(solvent)
         self.cur_param.apply(solvent.topology)
+        assign_chain_segids(solvent)
         return topology
 
     def _build_missing_water_hydrogens(self, residue, solvent_def):
@@ -1959,6 +1975,9 @@ class TopologyGenerator:
         with ``crimm.Utils.StructureUtils.resolve_altlocs``.
         """
         require_single_locations(chain)
+        chain_segid(
+            chain
+        )  # raises before anything changes if the id cannot name a segid
         chain.sort_residues()
         if chain.residues[0].resname == "ACE":
             # if the first residue is ACE, remove it
@@ -2005,6 +2024,7 @@ class TopologyGenerator:
             topology = HeterogenTopology()
         chain.topology = topology.load_chain(chain)
         self.cur_param.apply(chain.topology)
+        assign_chain_segids(chain)
         return topology
 
     @staticmethod
@@ -2256,6 +2276,12 @@ class TopologyGenerator:
                 f" is expected. {type(model)} is provided."
             )
         require_single_locations(model)
+        # every chain that gets topology gets a segid: check them all first
+        named = model.protein + model.RNA + model.DNA + model.ion + model.solvent
+        if self.cgenff_loader is not None:
+            named += model.ligand + model.co_solvent + model.phos_ligand
+        for chain in named:
+            chain_segid(chain)
         for chain in model.protein:
             self.generate(
                 chain,
@@ -2301,6 +2327,7 @@ class TopologyGenerator:
                 # Create chain topology after all residues are processed
                 topology = HeterogenTopology()
                 chain.topology = topology.load_chain(chain)
+                assign_chain_segids(chain)
             if self.save_cgenff_output:
                 self.cgenff_loader.write_all()
         else:
