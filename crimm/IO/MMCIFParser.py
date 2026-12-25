@@ -6,8 +6,10 @@
 """Module containing the parser class for constructing structures from mmCIF
 files from PDB"""
 
+import re
 import warnings
 from copy import deepcopy
+from itertools import product
 
 import numpy as np
 from Bio.Data.PDBData import protein_letters_3to1_extended
@@ -39,6 +41,60 @@ def _one_letter_seq(reported_res, entity_type):
             **nucleic_letters_3to1_stripped,
         }
     return "".join(lookup.get(mon_id, "X") for _num, mon_id in reported_res)
+
+
+def expand_oper_expression(expression):
+    """Expand an ``oper_expression`` of ``pdbx_struct_assembly_gen``.
+
+    Returns a list with one tuple of operator ids per copy. The ids of a tuple are
+    applied from right to left: ``(1-60)(61-88)`` means that operators 61 to 88 are
+    applied first, and 1 to 60 to each result.
+    """
+    text = re.sub(r"\s", "", str(expression))
+    if re.fullmatch(r"[^()]+|(\([^()]+\))+", text) is None:
+        raise ValueError(f"Cannot read assembly operator expression {expression!r}")
+    factors = []
+    for group in re.findall(r"[^()]+", text):
+        ids = []
+        for item in group.split(","):
+            limits = re.fullmatch(r"(\d+)-(\d+)", item)
+            if limits:
+                first, last = map(int, limits.groups())
+                ids.extend(str(i) for i in range(first, last + 1))
+            else:
+                ids.append(_oper_id(item))
+        factors.append(ids)
+    return list(product(*factors))
+
+
+def _oper_id(value):
+    """An operator id as a string. MMCIF2Dict turns numeric ids into integers."""
+    text = str(value)
+    return str(int(text)) if text.isdecimal() else text
+
+
+def _is_identity(matrix, vector):
+    return np.allclose(matrix, np.eye(3)) and np.allclose(vector, 0)
+
+
+def _detached_copy(chain):
+    """Deep copy of a chain without its parent, which deepcopy would copy as well"""
+    parent = chain.parent
+    chain.detach_parent()
+    try:
+        return deepcopy(chain)
+    finally:
+        chain.set_parent(parent)
+
+
+def _transform(chain, matrix, vector):
+    """Rotate and translate a chain, all alternate locations included"""
+    if _is_identity(matrix, vector):
+        return
+    # coordinates are rows, so the matrix is transposed
+    new_coords = get_coords(chain, include_alt=True) @ matrix.T + vector
+    for atom, coord in zip(chain.get_atoms(include_alt=True), new_coords):
+        atom.coord = coord.astype("f")
 
 
 class MMCIFParser:
@@ -353,92 +409,106 @@ class MMCIFParser:
             warnings.warn(f"No structure assembly info in {self.structure_id}")
             return
 
-        assemblies = dict()
-        entries = self.cifdict.create_namedtuples("pdbx_struct_assembly_gen")
         if self.use_bio_assembly:
-            entries = entries[:1]
+            entries = self._first_assembly_entries()
+        else:
+            entries = self.cifdict.create_namedtuples("pdbx_struct_assembly_gen")
+        assemblies = dict()
         for entry in entries:
-            chain_id_list = entry.asym_id_list.split(",")
-            assemblies[entry.assembly_id] = chain_id_list
+            # an assembly has one entry for each group of chains with its own operators
+            chain_ids = assemblies.setdefault(entry.assembly_id, [])
+            for chain_id in entry.asym_id_list.split(","):
+                if chain_id not in chain_ids:
+                    chain_ids.append(chain_id)
 
         return assemblies
 
+    def _first_assembly_entries(self):
+        """The ``pdbx_struct_assembly_gen`` entries of the first assembly listed."""
+        entries = self.cifdict.create_namedtuples("pdbx_struct_assembly_gen")
+        return [e for e in entries if e.assembly_id == entries[0].assembly_id]
+
     def _cif_find_symmetry_info(self):
-        symmetry_info = self.cifdict.get("pdbx_struct_oper_list")
-        if symmetry_info is None or self.assembly_dict is None:
+        """Return the operators of ``pdbx_struct_oper_list`` by their id"""
+        if "pdbx_struct_oper_list" not in self.cifdict or self.assembly_dict is None:
             return
-        operation_names = symmetry_info["type"]
-        matrices = np.empty((len(operation_names), 3, 3))
-        vectors = np.empty((len(operation_names), 3))
-        for key, val in symmetry_info.items():
-            if key.startswith("matrix"):
-                idx_j, idx_k = int(key[-2]) - 1, int(key[-1]) - 1
-                for idx_i, x in enumerate(val):
-                    matrices[idx_i, idx_j, idx_k] = x
-            if key.startswith("vector"):
-                idx_j = int(key[-1]) - 1
-                for idx_i, x in enumerate(val):
-                    vectors[idx_i, idx_j] = x
-
         operation_dict = {}
-        for i, (operation, matrix, vector) in enumerate(
-            zip(operation_names, matrices, vectors)
-        ):
-            operation_dict[i] = {"type": operation, "matrix": matrix, "vector": vector}
-
+        for entry in self.cifdict.create_namedtuples("pdbx_struct_oper_list"):
+            operation_dict[_oper_id(entry.id)] = {
+                "type": getattr(entry, "type", None),
+                "matrix": np.array(
+                    [[getattr(entry, f"matrix{i}{j}") for j in "123"] for i in "123"],
+                    dtype=float,
+                ),
+                "vector": np.array(
+                    [getattr(entry, f"vector{i}") for i in "123"], dtype=float
+                ),
+            }
         return operation_dict
 
-    def _oper_str_to_list(self, ops):
-        ops = ops.lstrip("(").rstrip(")")
-        if "," in ops:
-            return [int(op) - 1 for op in ops.split(",")]
-        elif "-" in ops:
-            st, end = ops.split("-")
-            return list(range(int(st) - 1, int(end)))
-        raise ValueError(f"Unknown Type of operation number format {ops}")
-
-    def _find_first_assembly_ops(self):
-        oper_details = self.cifdict.create_namedtuples("pdbx_struct_assembly_gen")
-        for oper_detail in oper_details:
-            if oper_detail.assembly_id != 1:
-                continue
-            op_val = oper_detail.oper_expression
-            if isinstance(op_val, str):
-                first_assem_ops = self._oper_str_to_list(op_val)
-            else:
-                first_assem_ops = [int(op_val) - 1]
-        return first_assem_ops
-
-    def _execute_symmetry_operations(self, model):
-        if not self.symmetry_ops:
-            return
-        reference_model = deepcopy(model)
-        reference_model.detach_parent()
-        idx_translations = [letters_to_index(chain.id) for chain in model]
-        last_idx = max(idx_translations)
-        for op_id in self._find_first_assembly_ops():
+    def _compose_operators(self, op_ids):
+        """Return the rotation matrix and the translation vector of operators applied
+        from right to left"""
+        matrix, vector = np.eye(3), np.zeros(3)
+        for op_id in reversed(op_ids):
             if op_id not in self.symmetry_ops:
                 raise ValueError(
                     f"Operation id {op_id} not found in listed symmetry ops"
                 )
             operation = self.symmetry_ops[op_id]
-            if operation["type"] == "identity operation":
+            matrix = operation["matrix"] @ matrix
+            vector = operation["matrix"] @ vector + operation["vector"]
+        return matrix, vector
+
+    def _find_chain_placements(self, model):
+        """Return (chain, matrix, vector) for every copy of a chain in the first
+        assembly, in the order of the assembly entries"""
+        placements = []
+        for entry in self._first_assembly_entries():
+            entry_chain_ids = entry.asym_id_list.split(",")
+            chains = [chain for chain in model if chain.id in entry_chain_ids]
+            for op_ids in expand_oper_expression(entry.oper_expression):
+                matrix, vector = self._compose_operators(op_ids)
+                placements.extend((chain, matrix, vector) for chain in chains)
+        return placements
+
+    def _execute_symmetry_operations(self, model):
+        """Turn the deposited chains into the first biological assembly.
+
+        One copy of each chain keeps the chain id: the one at the deposited position,
+        or the first one if the assembly does not include that position. The other
+        copies get new ids.
+        """
+        if not self.symmetry_ops:
+            return
+        placements = self._find_chain_placements(model)
+        kept = {}
+        for i, (chain, matrix, vector) in enumerate(placements):
+            if _is_identity(matrix, vector):
+                kept.setdefault(chain.id, i)
+        for i, (chain, _matrix, _vector) in enumerate(placements):
+            kept.setdefault(chain.id, i)
+
+        last_idx = max(letters_to_index(chain.id) for chain in model)
+        copies = []
+        for i, (chain, matrix, vector) in enumerate(placements):
+            if kept[chain.id] == i:
                 continue
+            last_idx += 1
+            chain_copy = _detached_copy(chain)
+            chain_copy.id = index_to_letters(last_idx)
+            _transform(chain_copy, matrix, vector)
+            copies.append(chain_copy)
+        # the originals move last, after all copies are made from them
+        for i in kept.values():
+            _transform(*placements[i])
+        for chain_copy in copies:
+            model.add(chain_copy)
+        if copies:
             warnings.warn(
-                f"{operation['type'].upper()} performed as specified in mmCIF file."
+                f"Added {len(copies)} chain copies of the biological assembly as "
+                "specified in mmCIF file."
             )
-            matrix, vector = operation["matrix"], operation["vector"]
-            copy_model = deepcopy(reference_model)
-            copy_coords = get_coords(copy_model)
-            new_coords = copy_coords @ matrix + vector
-            for i, atom in enumerate(copy_model.get_atoms()):
-                atom.coord = new_coords[i]
-            for chain in copy_model:
-                last_idx += 1
-                chain.detach_parent()
-                chain.id = index_to_letters(last_idx)
-            for chain in copy_model:
-                model.add(chain)
 
         model.reset_atom_serial_numbers()
 
@@ -456,10 +526,10 @@ class MMCIFParser:
             cell_info = self.cifdict.create_namedtuples("cell")[0]
             sb.structure.cell_info = cell_info._asdict()
 
-        if self.assembly_dict is None:
-            selected_chains = None
-        else:
+        selected_chains = None
+        if self.assembly_dict is not None:
             sb.structure.assemblies = self.assembly_dict
+        if self.assembly_dict is not None and self.use_bio_assembly:
             selected_chains = []
             for chain_list in self.assembly_dict.values():
                 selected_chains.extend(chain_list)
