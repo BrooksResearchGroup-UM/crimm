@@ -529,19 +529,59 @@ def test_load_path_reads_cgenff_topology():
     ResidueTopologySet("cgenff")
 
 
-def test_write_psf_reports_untyped_ligand(shared_prepared, tmp_path):
-    messages = write_psf(shared_prepared("3ptb"), str(tmp_path / "t.psf"))
-    assert any("BEN" in message and "No topology" in message for message in messages)
+@pytest.mark.parametrize("writer", [write_psf, write_crd])
+def test_writers_refuse_untyped_ligand(shared_prepared, tmp_path, writer):
+    """#46: 3PTB's benzamidine has no topology without CGenFF. The PSF could not
+    hold its atoms while the CRD did, so both writers refuse the model."""
+    with pytest.raises(
+        ValueError, match=r"B \(Ligand: BEN\).*drop_untyped_chains=True"
+    ):
+        writer(shared_prepared("3ptb"), str(tmp_path / "t.out"))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#46: with an untyped ligand the PSF skips its atoms but the CRD writes them "
-    "(3PTB: 3416 vs 3425), so the pair cannot be loaded together",
-)
-def test_psf_and_crd_agree_with_untyped_ligand(written):
-    _, psf_path, crd_path = written("3ptb")
-    assert len(read_psf(psf_path).atoms) == len(crd_atoms(crd_path))
+@pytest.mark.parametrize("writer", [get_psf_str, get_crd_str])
+def test_string_writers_refuse_untyped_ligand(shared_prepared, writer):
+    with pytest.raises(ValueError, match="Chains without topology"):
+        writer(shared_prepared("3ptb"))
+
+
+def test_psf_refusal_comes_before_validation_warnings(shared_prepared, tmp_path):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match="Chains without topology"):
+            write_psf(shared_prepared("3ptb"), str(tmp_path / "t.psf"))
+
+
+def test_psf_and_crd_agree_when_untyped_chains_are_dropped(shared_prepared, tmp_path):
+    model = shared_prepared("3ptb")
+    psf_path, crd_path = str(tmp_path / "t.psf"), str(tmp_path / "t.crd")
+    with pytest.warns(UserWarning, match=r"left out of the PSF .*B \(Ligand: BEN\)"):
+        issues = write_psf(model, psf_path, drop_untyped_chains=True)
+    with pytest.warns(UserWarning, match=r"left out of the CRD .*B \(Ligand: BEN\)"):
+        write_crd(model, crd_path, drop_untyped_chains=True)
+    assert not any("BEN" in issue for issue in issues)
+    psf_atoms = read_psf(psf_path).atoms
+    crd = crd_atoms(crd_path)
+    assert len(psf_atoms) == len(crd)
+    assert "BEN" not in {atom.parent.resname for atom in crd}
+    typed = [chain for chain in model if chain.topology is not None]
+    assert len(crd) == sum(len(list(chain.get_atoms())) for chain in typed)
+    for path in (psf_path, crd_path):  # the title lists only the chains written
+        with open(path) as handle:
+            assert "B(ligand)" not in handle.read()
+
+
+def test_dropping_keeps_a_model_without_untyped_chains_unchanged(shared_prepared):
+    def body(text):
+        return [line for line in text.splitlines() if not line.startswith("*")]
+
+    model = shared_prepared("1ubq")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing to drop, nothing to warn about
+        dropped_psf = get_psf_str(model, drop_untyped_chains=True)
+        dropped_crd = get_crd_str(model, drop_untyped_chains=True)
+    assert body(dropped_psf) == body(get_psf_str(model))
+    assert body(dropped_crd) == body(get_crd_str(model))
 
 
 def test_dna_psf_atom_count_matches_model(written):

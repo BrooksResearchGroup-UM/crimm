@@ -28,7 +28,7 @@ Issue #105 does not exist.
 | Where | Issues |
 | --- | --- |
 | Phase 0: Safety net | #39 golden files, #40 ruff, #41 CI, #42 benchmarks, #107 CHARMM and pyCHARMM (closed 2026-10-28), #109 to #111 ruff follow-ups (ignored rules, repo-wide format, pre-commit). #40 to #42 closed when PR #108 merged (2026-10-26); #111 and the format half of #110 merged with PR #117 (2026-10-30); #109 and #110 closed by PR #126 (2026-11-02). **Phase 0 done 2026-11-02, milestone closed.** |
-| Phase 1: Bugs | #43, #44 (Stan), #45 to #49 (found by tests), #50 to #56, #57 (closed by PR #108, 2026-10-26), #59 (hotfix, needed by a downstream project), #58 (optional imports, 1.5), #112 (disulfide dihedrals, found by the pyCHARMM tests), #120 (PSF term order, found by the golden-file tests), #124 (blank segment IDs in a CRD written before the PSF). **2026-12-03: #43 to #45, #47 to #49, #51 to #56 and #120 merged; open: #46, #50, #112, #124, and the bugs found while fixing them (#161 to #165, #167, #178, #182, #183).** |
+| Phase 1: Bugs | #43, #44 (Stan), #45 to #49 (found by tests), #50 to #56, #57 (closed by PR #108, 2026-10-26), #59 (hotfix, needed by a downstream project), #58 (optional imports, 1.5), #112 (disulfide dihedrals, found by the pyCHARMM tests), #120 (PSF term order, found by the golden-file tests), #124 (blank segment IDs in a CRD written before the PSF). **2026-12-03: #43 to #45, #47 to #49, #51 to #56 and #120 merged; open: #50, #112, #124, and the bugs found while fixing them (#161 to #165, #167, #178, #182, #183).** |
 | Phase 2: TODOs | #60 to #70 (planned here; each one's phase is decided when it starts), #87 (topology TODOs 16 to 21, resolved in Phase 4) |
 | Features, no milestone | #71 to #76 (TODOs 22 to 27) |
 | Phase 3: Refactor | #77 to #85, #127 (wider ruff rule set, moved from #110) |
@@ -128,7 +128,7 @@ and the marker is not removed.
 | Where | Problem | Test | Size |
 | --- | --- | --- | --- |
 | #45 `IO/PSFWriter.py`, DNA | **Fixed: merged 2026-12-03 (PR #170; also #133).** For 1BNA the PSF had 394 atoms per strand where the model has 383 (one atom duplicated in 11 of 12 residues), and the PSF total charge was +9 where the model's is -24. Cause: `ResiduePatcher` gave DEOX's `ATOM P`, listed before any `GROUP`, a group of its own while P stayed in its RESI group; patch atoms outside a `GROUP` now keep their group, as in CHARMM. | `test_psf_crd.py::test_dna_psf_atom_count_matches_model`, `::test_dna_psf_charge_matches_model` | M |
-| #46 `IO/PSFWriter.py` and `IO/CRDWriter.py` | A ligand without topology (no CGenFF) is left out of the PSF but written to the CRD (3PTB: 3416 against 3425 atoms). Decide on one behaviour for both writers. | `test_psf_crd.py::test_psf_and_crd_agree_with_untyped_ligand` | S |
+| #46 `IO/PSFWriter.py` and `IO/CRDWriter.py` | **Fixed (#46).** A ligand without topology (no CGenFF) was left out of the PSF but written to the CRD (3PTB: 3416 against 3425 atoms). Both writers now refuse a chain without topology; `drop_untyped_chains=True` leaves it out of both. | `test_psf_crd.py::test_psf_and_crd_agree_when_untyped_chains_are_dropped` | S |
 | #48 **Fixed: merged 2026-12-03 (PR #172).** `PolymerChain.seq` | Returned `X` for every DNA residue; `can_seq` was correct. Biopython pads nucleic keys (`"DA "`); crimm now strips them. | `test_parsing.py::test_dna_present_sequence_matches_canonical` | S |
 | #112 `TopologyGenerator`, disulfides | Each disulfide cysteine gets `N-CA-CB-SG` and `C-CA-CB-SG` twice and lacks `HB1/HB2-CB-SG-SG'`; the dihedral count is unchanged, so count checks miss it. DIHE is 1.10 kcal/mol off CHARMM's on 1CRN; 3PTB has 24 duplicates. Probably the hand-written DISU path (#87, item 16). | `test_topology.py::test_no_dihedral_is_listed_twice[1crn,3ptb]`, `test_pycharmm.py` 1CRN comparisons | M |
 | #120 **Fixed: merged 2026-12-03 (PR #177).** `IO/PSFWriter.py`, `TopologyGenerator` | Angles and dihedrals change order and direction from run to run, because they are collected in sets and `DisorderedAtom` hashes by address. The terms are the same, so CHARMM sees the same system. | `test_golden.py::test_psf_term_order_is_reproducible` | S |
@@ -352,7 +352,7 @@ Problems already found that such a check or object would have caught or prevente
 
 - #124: a CRD written before a PSF has blank segment IDs, because segment IDs are assigned as a
   side effect of writing the PSF.
-- #46: a ligand without topology is written to the CRD but left out of the PSF.
+- #46 (fixed): a ligand without topology was written to the CRD but left out of the PSF.
 - #47 and G5 in the handoff: atoms without a `topo_definition`, after which a chain's
   `total_charge` is `None` instead of an error.
 
