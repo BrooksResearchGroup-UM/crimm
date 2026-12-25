@@ -211,13 +211,17 @@ def _generate_system_info(entity) -> list:
     has_cgenff = False
     ion_types = set()
 
+    # Chains left out of the files (drop_untyped_chains=True) are not described
+    written_chains = []
     if model is not None:
-        has_untyped = any(getattr(c, "topology", None) is None for c in model)
-        has_typed = any(getattr(c, "topology", None) is not None for c in model)
-        for chain in model:
-            if has_untyped and has_typed and getattr(chain, "topology", None) is None:
-                # left out of the files (drop_untyped_chains=True)
-                continue
+        written_chains = list(model)
+        if any(getattr(c, "topology", None) is not None for c in written_chains):
+            written_chains = [
+                c for c in written_chains if getattr(c, "topology", None) is not None
+            ]
+
+    if model is not None:
+        for chain in written_chains:
             chain_id = chain.id
             chain_type = getattr(chain, "chain_type", "Unknown")
 
@@ -257,7 +261,7 @@ def _generate_system_info(entity) -> list:
     n_waters = 0
     n_ions = 0
     if model is not None:
-        for chain in model:
+        for chain in written_chains:
             chain_type = getattr(chain, "chain_type", "Unknown")
             if chain_type == "Solvent":
                 n_waters = len(list(chain.get_residues()))

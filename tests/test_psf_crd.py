@@ -571,6 +571,32 @@ def test_psf_and_crd_agree_when_untyped_chains_are_dropped(shared_prepared, tmp_
             assert "B(ligand)" not in handle.read()
 
 
+def test_psf_of_a_chain_list_refuses_an_untyped_chain(shared_prepared):
+    """From the Macroscope review of #219: a list of chains is checked too."""
+    model = shared_prepared("3ptb")
+    with pytest.raises(ValueError, match=r"B \(Ligand: BEN\)"):
+        get_psf_str([model["A"], model["B"]])
+    with pytest.warns(UserWarning, match="left out of the PSF"):
+        text = get_psf_str([model["A"], model["B"]], drop_untyped_chains=True)
+    assert " BEN " not in text
+
+
+def test_title_counts_only_the_solvent_and_ions_written(prepared_model):
+    """From the Macroscope review of #219: a dropped ion chain is not counted."""
+    model = prepared_model("3ptb")
+    model.ion[0].topology = None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for text in (
+            get_psf_str(model, drop_untyped_chains=True),
+            get_crd_str(model, drop_untyped_chains=True),
+        ):
+            title = [line for line in text.splitlines() if line.startswith("*")]
+            solvation = [line for line in title if "Solvation" in line]
+            assert solvation and "62 waters" in solvation[0]
+            assert "ions" not in solvation[0], solvation
+
+
 def test_dropping_keeps_a_model_without_untyped_chains_unchanged(shared_prepared):
     def body(text):
         return [line for line in text.splitlines() if not line.startswith("*")]

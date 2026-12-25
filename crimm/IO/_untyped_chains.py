@@ -10,7 +10,10 @@ from typing import List
 
 
 def _chains_of(entity) -> list:
-    """The chains of a Model, Structure or Chain; a Residue or Atom has none."""
+    """The chains of a Model, Structure, Chain or list of chains; a Residue or
+    Atom has none."""
+    if isinstance(entity, (list, tuple)):
+        return [chain for item in entity for chain in _chains_of(item)]
     if hasattr(entity, "get_chains"):
         return list(entity.get_chains())
     if hasattr(entity, "child_list") and hasattr(entity, "topology"):
