@@ -12,6 +12,7 @@ Format specification (from CHARMM source io/coorio.F90):
 
 from typing import List, Union
 
+from crimm.IO._untyped_chains import check_untyped_chains
 from crimm.StructEntities.Atom import Atom
 from crimm.StructEntities.Chain import Chain
 from crimm.StructEntities.Model import Model
@@ -210,8 +211,17 @@ def _generate_system_info(entity) -> list:
     has_cgenff = False
     ion_types = set()
 
+    # Chains left out of the files (drop_untyped_chains=True) are not described
+    written_chains = []
     if model is not None:
-        for chain in model:
+        written_chains = list(model)
+        if any(getattr(c, "topology", None) is not None for c in written_chains):
+            written_chains = [
+                c for c in written_chains if getattr(c, "topology", None) is not None
+            ]
+
+    if model is not None:
+        for chain in written_chains:
             chain_id = chain.id
             chain_type = getattr(chain, "chain_type", "Unknown")
 
@@ -251,7 +261,7 @@ def _generate_system_info(entity) -> list:
     n_waters = 0
     n_ions = 0
     if model is not None:
-        for chain in model:
+        for chain in written_chains:
             chain_type = getattr(chain, "chain_type", "Unknown")
             if chain_type == "Solvent":
                 n_waters = len(list(chain.get_residues()))
@@ -379,6 +389,7 @@ def get_crd_str(
     title: str = "",
     include_lonepairs: bool = True,
     reset_serial: bool = True,
+    drop_untyped_chains: bool = False,
 ) -> str:
     """Get CHARMM CRD format string from a crimm entity.
 
@@ -394,14 +405,29 @@ def get_crd_str(
         Include lone pair pseudo-atoms for CGENFF ligands
     reset_serial : bool, default True
         Reset atom serial numbers starting from 1
+    drop_untyped_chains : bool, default False
+        A chain without topology (e.g. a ligand without CGenFF) raises
+        ValueError, since the PSF cannot hold its atoms. If True, such chains
+        are left out of the CRD; pass the same flag to ``write_psf``.
 
     Returns
     -------
     str
         CRD format string
     """
+    dropped = check_untyped_chains(entity, drop_untyped_chains, "CRD")
+
     # Get atoms
     atoms = _get_atoms_from_entity(entity, include_lonepairs)
+    if dropped:
+        dropped_ids = {id(chain) for chain in dropped}
+        atoms = [
+            atom
+            for atom in atoms
+            if atom.parent is None
+            or atom.parent.parent is None
+            or id(atom.parent.parent) not in dropped_ids
+        ]
     natom = len(atoms)
 
     if natom == 0:
@@ -508,6 +534,7 @@ def write_crd(
     title: str = "",
     include_lonepairs: bool = True,
     reset_serial: bool = True,
+    drop_untyped_chains: bool = False,
 ) -> None:
     """Write CHARMM CRD format file from a crimm entity.
 
@@ -525,6 +552,10 @@ def write_crd(
         Include lone pair pseudo-atoms for CGENFF ligands
     reset_serial : bool, default True
         Reset atom serial numbers starting from 1
+    drop_untyped_chains : bool, default False
+        A chain without topology (e.g. a ligand without CGenFF) raises
+        ValueError, since the PSF cannot hold its atoms. If True, such chains
+        are left out of the CRD; pass the same flag to ``write_psf``.
     """
     crd_str = get_crd_str(
         entity,
@@ -532,6 +563,7 @@ def write_crd(
         title=title,
         include_lonepairs=include_lonepairs,
         reset_serial=reset_serial,
+        drop_untyped_chains=drop_untyped_chains,
     )
 
     with open(filepath, "w", encoding="utf-8") as f:

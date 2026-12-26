@@ -5,7 +5,8 @@ run ``pytest tests/test_golden.py --update-golden`` and commit the regenerated f
 ``CHANGELOG.md`` entry; the changed bytes then show in the pull request.
 
 Golden files must not encode known bugs. Each of these fixes adds its file:
-the 1CRN PSF waits for #112, 3PTB for #46, 1BNA for #45.
+the 1CRN PSF waits for #112, 1BNA for #45. 3PTB is written with
+``drop_untyped_chains=True``: its benzamidine has no topology without CGenFF (#46).
 """
 
 import difflib
@@ -22,8 +23,8 @@ from conftest import DATA_DIR
 from crimm.IO import CRDParser, get_crd_str, get_psf_str
 
 GOLDEN_DIR = DATA_DIR / "golden"
-PSF_IDS = ["1ubq", "2igd"]
-CRD_IDS = ["1ubq", "1crn", "2igd"]
+PSF_IDS = ["1ubq", "2igd", "3ptb"]
+CRD_IDS = ["1ubq", "1crn", "2igd", "3ptb"]
 
 
 def drop_title(text):
@@ -34,14 +35,15 @@ def drop_title(text):
 
 
 def normalized_psf(model):
-    return drop_title(get_psf_str(model))
+    # drops nothing but 3PTB's untyped benzamidine
+    return drop_title(get_psf_str(model, drop_untyped_chains=True))
 
 
 def normalized_crd(model):
     # Match PSF/CRD export order: the PSF writer assigns segment IDs in place.
     # TODO(#124): drop this call once the CRD writer no longer needs a PSF written first.
-    get_psf_str(model)
-    return drop_title(get_crd_str(model))
+    get_psf_str(model, drop_untyped_chains=True)
+    return drop_title(get_crd_str(model, drop_untyped_chains=True))
 
 
 def assert_matches_golden(text, filename, request):

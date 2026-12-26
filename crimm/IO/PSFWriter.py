@@ -15,6 +15,7 @@ Format specification (from CHARMM source io/psfres.F90):
 import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from crimm.IO._untyped_chains import check_untyped_chains
 from crimm.StructEntities.Atom import Atom
 from crimm.StructEntities.Chain import BaseChain
 from crimm.StructEntities.Model import Model
@@ -36,6 +37,11 @@ class PSFWriter:
         If True, crystallographic waters/ions get separate segids (CRWT/CION)
         from generated ones (SOLV/IONS). If False (default), all waters use
         SOLV and all ions use IONS regardless of source.
+    drop_untyped_chains : bool, default False
+        A model with a chain that has no topology (e.g. a ligand without CGenFF)
+        raises ValueError, since the PSF could not hold its atoms while the CRD
+        does. If True, such chains are left out of the PSF with a warning; write
+        the CRD with ``drop_untyped_chains=True`` too.
 
     Attributes
     ----------
@@ -64,10 +70,12 @@ class PSFWriter:
         extended: bool = True,
         xplor: bool = True,
         separate_crystal_segids: bool = False,
+        drop_untyped_chains: bool = False,
     ):
         self.extended = extended
         self.xplor = xplor
         self.separate_crystal_segids = separate_crystal_segids
+        self.drop_untyped_chains = drop_untyped_chains
         self._atom_map: Dict[Atom, int] = {}
         self._atoms: List[Atom] = []
         self._lonepairs: List[dict] = []  # CHARMM format LP entries
@@ -196,11 +204,17 @@ class PSFWriter:
         """
         if isinstance(entity, BaseChain):
             return [entity]
+        chains = None
         if isinstance(entity, Model):
-            return list(entity.chains)
-        if isinstance(entity, List):
+            chains = list(entity.chains)
+        elif isinstance(entity, List):
             if all(isinstance(c, BaseChain) for c in entity):
-                return entity
+                chains = entity
+        if chains is not None:
+            if self.drop_untyped_chains:
+                dropped = [c for c in chains if getattr(c, "topology", None) is None]
+                chains = [chain for chain in chains if chain not in dropped]
+            return chains
         raise ValueError(
             f"Input must be a Model or Chain object"
             f" or a list of Chain objects, but got {type(entity)}"
@@ -301,6 +315,10 @@ class PSFWriter:
         self._lonepairs = []
         self._lp_atoms = set()
         self._segid_map = {}
+
+        if not isinstance(model, BaseChain):
+            # raises unless drop_untyped_chains; a lone chain is checked below
+            check_untyped_chains(model, self.drop_untyped_chains, "PSF")
 
         # Validate topology before writing (CHARMM-style pre-generation checks)
         # This catches issues that CHARMM would normally find during PSF generation
@@ -571,13 +589,12 @@ class PSFWriter:
         idx = 1
         # Normalize input: if Chain, wrap in list; if Model, iterate directly
         chains = [model] if isinstance(model, BaseChain) else model
-        skipped_chains = []
 
         for chain in chains:
-            # Skip chains without topology (e.g., ligands without CGENFF)
+            # Chains without topology were refused, or are dropped on request
+            # (drop_untyped_chains), in get_psf_string
             if not isinstance(model, BaseChain):
                 if not hasattr(chain, "topology") or chain.topology is None:
-                    skipped_chains.append(chain)
                     continue
 
             for residue in chain:
@@ -658,14 +675,6 @@ class PSFWriter:
                                     "values": values,
                                 }
                             )
-
-        # Warn about skipped chains
-        if skipped_chains:
-            chain_info = [f"{c.id}" for c in skipped_chains]
-            warnings.warn(
-                f"Chains excluded from PSF (no topology): {chain_info}. "
-                "Use TopologyGenerator with cgenff_excutable_path to generate ligand topology."
-            )
 
     def _write_header(self, has_cmap: bool) -> str:
         """Write PSF header line with format keywords.
@@ -1292,6 +1301,7 @@ def write_psf(
     xplor: bool = True,
     title: str = "",
     separate_crystal_segids: bool = False,
+    drop_untyped_chains: bool = False,
 ) -> List[str]:
     """Write CHARMM PSF format file from a crimm Model. Return a list of issues found during validation (empty if no issues).
     The PSF file will be written even if issues exist.
@@ -1312,6 +1322,10 @@ def write_psf(
         If True, crystallographic waters/ions get separate segids (CRWT/CION)
         from generated ones (SOLV/IONS). If False (default), all waters use
         SOLV and all ions use IONS regardless of source.
+    drop_untyped_chains : bool, default False
+        A chain without topology (e.g. a ligand without CGenFF) raises
+        ValueError. If True, such chains are left out of the PSF; pass the same
+        flag to ``write_crd`` so the CRD holds the same atoms.
 
     Returns
     -------
@@ -1328,8 +1342,14 @@ def write_psf(
     >>> issues = write_psf(model, 'system.psf', separate_crystal_segids=True)
     """
     writer = PSFWriter(
-        extended=extended, xplor=xplor, separate_crystal_segids=separate_crystal_segids
+        extended=extended,
+        xplor=xplor,
+        separate_crystal_segids=separate_crystal_segids,
+        drop_untyped_chains=drop_untyped_chains,
     )
+    if not isinstance(model, BaseChain):
+        # refuse before validation warns about the untyped chains' residues
+        check_untyped_chains(model, drop_untyped_chains, "PSF", warn=False)
     issues = writer.validate_for_simulation(model, strict=False)
     writer.write(model, filepath, title)
     return issues
@@ -1341,6 +1361,7 @@ def get_psf_str(
     xplor: bool = True,
     title: str = "",
     separate_crystal_segids: bool = False,
+    drop_untyped_chains: bool = False,
 ) -> str:
     """Get CHARMM PSF format string from a crimm Model.
 
@@ -1358,6 +1379,10 @@ def get_psf_str(
         If True, crystallographic waters/ions get separate segids (CRWT/CION)
         from generated ones (SOLV/IONS). If False (default), all waters use
         SOLV and all ions use IONS regardless of source.
+    drop_untyped_chains : bool, default False
+        A chain without topology (e.g. a ligand without CGenFF) raises
+        ValueError. If True, such chains are left out of the PSF; pass the same
+        flag to ``write_crd`` so the CRD holds the same atoms.
 
     Returns
     -------
@@ -1365,8 +1390,14 @@ def get_psf_str(
         PSF format string
     """
     writer = PSFWriter(
-        extended=extended, xplor=xplor, separate_crystal_segids=separate_crystal_segids
+        extended=extended,
+        xplor=xplor,
+        separate_crystal_segids=separate_crystal_segids,
+        drop_untyped_chains=drop_untyped_chains,
     )
+    if not isinstance(model, BaseChain):
+        # refuse before validation warns about the untyped chains' residues
+        check_untyped_chains(model, drop_untyped_chains, "PSF", warn=False)
     issues = writer.validate_for_simulation(model, strict=False)
     if issues:
         warnings.warn(
