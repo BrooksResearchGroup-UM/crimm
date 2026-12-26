@@ -67,31 +67,96 @@ def test_the_chain_is_copied_unless_inplace(organized_model):
     assert len(chain) == 76
 
 
+# Atoms of the residues on either side that the loop's end residues bond to
+BONDED_ANCHOR = ("C", "CA", "O")
+BONDED_TARGET = ("N", "CA", "CD")
+
+
 def test_loop_does_not_run_through_the_protein(organized_model):
-    model, chain = _gapped_chain(organized_model, (8, 10))
+    """Every atom counts, the side chains of the residues on either side
+    included, except the backbone atoms the loop bonds to."""
+    _, chain = _gapped_chain(organized_model, (8, 10))
     built = _build(chain)
     loop = np.array([built[r][name].coord for r in (8, 9, 10) for name in BACKBONE])
     rest = np.array(
         [
             atom.coord
             for residue in built
-            if not 7 <= residue.id[1] <= 11
+            if not 8 <= residue.id[1] <= 10
             for atom in residue
+            if not (residue.id[1] == 7 and atom.get_id() in BONDED_ANCHOR)
+            and not (residue.id[1] == 11 and atom.get_id() in BONDED_TARGET)
         ]
     )
     closest = np.min(np.linalg.norm(loop[:, None] - rest[None], axis=2))
     assert closest > ArcLoopBuilder.CLASH_DIST
 
 
+def _bare_loop(n_residues=3):
+    return {
+        "anchor": {"CA": np.array([0.0, 0.0, 0.0]), "C": np.array([1.2, 0.9, 0.0])},
+        "target": {"CA": np.array([7.0, 0.0, 0.0]), "N": np.array([5.8, 0.9, 0.0])},
+        "loop": ["GLY", "ALA", "SER", "THR"][:n_residues],
+        "loop_res_ids": list(range(2, 2 + n_residues)),
+    }
+
+
+def test_anchor_side_chain_is_an_obstacle():
+    """From the Macroscope review of #220: an atom of the anchor residue other
+    than the backbone the loop bonds to is avoided."""
+    loop = _bare_loop()
+    first = ArcLoopBuilder(loop, []).build()
+    blocker = first[0]["CA"].coord.copy()
+    loop["anchor_atoms"] = {**loop["anchor"], "CB": blocker}
+    builder = ArcLoopBuilder(loop, [])
+    second = builder.build()
+    distances = [
+        np.linalg.norm(res[name].coord - blocker) for res in second for name in BACKBONE
+    ]
+    assert min(distances) > ArcLoopBuilder.CLASH_DIST
+    assert builder.n_clashes == 0  # the bonded anchor C and CA do not count
+
+
+def test_gap_next_to_a_modified_residue_is_built(organized_model):
+    """From the Macroscope review of #220: a heterogen neighbor (id 'H_...') is
+    found by its sequence number."""
+    _, chain = _gapped_chain(organized_model, (30, 32))
+    residue = chain[29]
+    chain.detach_child(residue.id)
+    residue.id = ("H_MLY", 29, " ")
+    chain.add(residue)
+    chain.sort_residues()
+    loops = report_loops(chain)
+    assert [loop["anchor_id"] for loop in loops] == [("H_MLY", 29, " ")]
+    assert _build(chain).missing_res == []
+
+
+def test_two_residue_loop_keeps_ideal_spacing(organized_model):
+    """From the Macroscope review of #220: with no arc between the junctions,
+    the two C-alphas must still be 3.8 Å apart."""
+    _, chain = _gapped_chain(organized_model, (31, 32))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing to warn about
+        built = build_arc_loops(chain)
+    for resseq in range(30, 33):
+        assert built[resseq]["CA"] - built[resseq + 1]["CA"] == pytest.approx(
+            3.8, abs=0.15
+        )
+        assert built[resseq]["C"] - built[resseq + 1]["N"] == pytest.approx(
+            1.33, abs=0.1
+        )
+
+
+def test_one_residue_that_cannot_join_ideally_warns(organized_model):
+    _, chain = _gapped_chain(organized_model, (31, 31))
+    with pytest.warns(UserWarning, match="could not be joined with ideal peptides"):
+        build_arc_loops(chain)
+
+
 @pytest.mark.parametrize("side", [1.0, -1.0])
 def test_arc_swings_away_from_the_walls(side):
     """Walls on one side of the anchor-target axis push the arc to the other."""
-    loop = {
-        "anchor": {"CA": np.array([0.0, 0.0, 0.0]), "C": np.array([1.2, 0.9, 0.0])},
-        "target": {"CA": np.array([7.0, 0.0, 0.0]), "N": np.array([5.8, 0.9, 0.0])},
-        "loop": ["GLY", "ALA", "SER"],
-        "loop_res_ids": [2, 3, 4],
-    }
+    loop = _bare_loop()
     grid = np.mgrid[-4:12:1.0, -8:9:1.0, 2:9:1.0].reshape(3, -1).T
     walls = grid * np.array([1.0, 1.0, side])
     residues = ArcLoopBuilder(loop, walls).build()

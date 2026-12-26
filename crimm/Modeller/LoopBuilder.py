@@ -130,10 +130,10 @@ def report_loops(chain: PolymerChain):
     loops = []
     for gap in chain.gaps:
         res_ids = sorted(gap)
-        anchor_id, target_id = (" ", res_ids[0] - 1, " "), (" ", res_ids[-1] + 1, " ")
-        if anchor_id not in chain or target_id not in chain:
+        # by sequence number, so a modified (heterogen) neighbor is found too
+        if res_ids[0] - 1 not in chain or res_ids[-1] + 1 not in chain:
             continue  # a missing terminus
-        anchor, target = chain[anchor_id], chain[target_id]
+        anchor, target = chain[res_ids[0] - 1], chain[res_ids[-1] + 1]
         for residue, names in ((anchor, ("C", "CA")), (target, ("N", "CA"))):
             absent = [name for name in names if name not in residue]
             if absent:
@@ -145,14 +145,25 @@ def report_loops(chain: PolymerChain):
         loops.append(
             {
                 "anchor": {"C": anchor["C"].coord, "CA": anchor["CA"].coord},
-                "anchor_id": anchor_id,
+                "anchor_atoms": _heavy_atom_coords(anchor),
+                "anchor_id": anchor.id,
                 "loop_res_ids": res_ids,
                 "loop": missing_res,
                 "target": {"N": target["N"].coord, "CA": target["CA"].coord},
-                "target_id": target_id,
+                "target_atoms": _heavy_atom_coords(target),
+                "target_id": target.id,
             }
         )
     return loops
+
+
+def _heavy_atom_coords(residue):
+    """{atom name: coordinates} of a residue's heavy atoms."""
+    return {
+        atom.get_id(): atom.coord
+        for atom in residue.get_atoms()
+        if (atom.element or atom.get_id()[0]) != "H"
+    }
 
 
 def _clean_sequence(sequence):
@@ -1134,8 +1145,11 @@ class ArcLoopBuilder:
                 ``anchor`` {'C', 'CA'} and ``target`` {'N', 'CA'} coordinates of
                 the residues before and after the gap, ``loop`` the residue names
                 of the missing residues and ``loop_res_ids`` their resseqs.
-            protein_atoms: (N, 3) coordinates of the atoms the loop should avoid
-                (the anchor and target residues should be left out).
+                Optional ``anchor_atoms`` and ``target_atoms`` ({name: coordinates}
+                of the anchor and target residues) make their atoms obstacles too,
+                except the backbone atoms the loop's end residues bond to.
+            protein_atoms: (N, 3) coordinates of the other atoms the loop should
+                avoid (leave the anchor and target residues out).
             topo: ResidueTopologySet("protein") to take the residue definitions
                 from; loaded if not given.
         """
@@ -1165,6 +1179,18 @@ class ArcLoopBuilder:
         protein_atoms = np.asarray(protein_atoms, dtype=float).reshape(-1, 3)
         self.protein_atoms = protein_atoms
         self._tree = cKDTree(protein_atoms) if len(protein_atoms) else None
+        # atoms of the residues on either side, each with the loop atoms it is
+        # (nearly) bonded to: (coordinates, loop residue index, loop atom names)
+        self._endpoint_atoms = []
+        last = self.num_residues - 1
+        for key, res_index, near in (
+            ("anchor_atoms", 0, _ANCHOR_NEAR),
+            ("target_atoms", last, _TARGET_NEAR),
+        ):
+            for name, coord in loop.get(key, {}).items():
+                self._endpoint_atoms.append(
+                    (np.asarray(coord, dtype=float), res_index, near.get(name, ()))
+                )
         self.n_clashes = None  # of the arc built, set by build()
 
     def _arc_angle(self, chord_len, n_steps):
@@ -1255,14 +1281,17 @@ class ArcLoopBuilder:
         returned, best first."""
         start, end = self.start["CA"], self.end["CA"]
         guide = self._arc(start, end, self.num_residues, direction)
+        # one or two residues have no arc between the junctions to absorb an
+        # unsuitable pair, so try the junction circles more finely
+        n_points = {1: 72, 2: 36}.get(self.num_residues, 12)
         firsts = self._circle_points(
-            start, _CA_CA, self.start["C"], _C_TO_NEXT_CA, guide[0]
+            start, _CA_CA, self.start["C"], _C_TO_NEXT_CA, guide[0], n_points
         )
         if self.num_residues == 1:
             lasts = [None]
         else:
             lasts = self._circle_points(
-                end, _CA_CA, self.end["N"], _CA_TO_NEXT_N, guide[-1]
+                end, _CA_CA, self.end["N"], _CA_TO_NEXT_N, guide[-1], n_points
             )
         candidates = []
         for first in firsts:
@@ -1276,11 +1305,13 @@ class ArcLoopBuilder:
                 else:
                     inner = self._arc(first, last, self.num_residues - 2, direction)
                     trace = [first, *inner, last]
-                    stretch = max(
-                        0.0,
-                        np.linalg.norm(last - first)
-                        - (self.num_residues - 1) * self.CA_CA_DIST,
-                    )
+                    span = np.linalg.norm(last - first)
+                    if self.num_residues == 2:  # the two must be 3.8 Å apart
+                        stretch = abs(span - self.CA_CA_DIST)
+                    else:
+                        stretch = max(
+                            0.0, span - (self.num_residues - 1) * self.CA_CA_DIST
+                        )
                 cost = (
                     10 * stretch
                     + self._virtual_angle_penalty([start, *trace, end])
@@ -1417,10 +1448,18 @@ class ArcLoopBuilder:
     def _clashes(self, coords):
         """(number of backbone atoms closer than CLASH_DIST to the protein,
         closest distance)."""
-        if self._tree is None:
-            return 0, np.inf
         points = np.array([res[name] for res in coords for name in self.BACKBONE])
-        distances, _ = self._tree.query(points)
+        if self._tree is not None:
+            distances, _ = self._tree.query(points)
+        else:
+            distances = np.full(len(points), np.inf)
+        n_names = len(self.BACKBONE)
+        for coord, res_index, bonded in self._endpoint_atoms:
+            to_atom = np.linalg.norm(points - coord, axis=1)
+            for k, name in enumerate(self.BACKBONE):
+                if name in bonded:
+                    to_atom[res_index * n_names + k] = np.inf
+            distances = np.minimum(distances, to_atom)
         return int(np.sum(distances < self.CLASH_DIST)), float(distances.min())
 
     def check_clashes(self, backbone):
@@ -1440,7 +1479,8 @@ class ArcLoopBuilder:
         chord_len = np.linalg.norm(chord)
         if chord_len < 1e-6:
             raise ValueError("The anchor and target C-alphas coincide")
-        if self._arc_angle(chord_len, self.num_residues + 1) is None:
+        too_far = self._arc_angle(chord_len, self.num_residues + 1) is None
+        if too_far:
             warnings.warn(
                 f"The anchor and target C-alphas of loop {self.res_ids[0]}-"
                 f"{self.res_ids[-1]} are {chord_len:.1f} Å apart, more than "
@@ -1464,6 +1504,18 @@ class ArcLoopBuilder:
                 if best_score is None or score < best_score:
                     best, best_score = (trace, coords), score
         trace, coords = best
+        if not too_far:
+            all_cas = [start, *trace, end]
+            spacing = [
+                float(np.linalg.norm(b - a)) for a, b in zip(all_cas, all_cas[1:])
+            ]
+            off = [d for d in spacing if abs(d - self.CA_CA_DIST) > 0.15]
+            if off:
+                warnings.warn(
+                    f"Loop {self.res_ids[0]}-{self.res_ids[-1]} could not be "
+                    "joined with ideal peptides: CA-CA distances "
+                    f"{[round(d, 2) for d in spacing]} Å. Minimise before use."
+                )
         self.n_clashes = self._clashes(coords)[0]
         if self.n_clashes:
             warnings.warn(
@@ -1509,6 +1561,10 @@ _CA_CA = float(np.hypot(*_IDEAL_PEPTIDE["CA+"]))  # 3.80 Å
 _C_TO_NEXT_CA = float(np.hypot(_CA_CA - _IDEAL_PEPTIDE["C"][0], _IDEAL_PEPTIDE["C"][1]))
 _CA_TO_NEXT_N = float(np.hypot(*_IDEAL_PEPTIDE["N+"]))
 _N_CA_C = 111.0  # degrees
+# Loop atoms within about 2.5 Å of an atom of the residue before the gap (first
+# loop residue) or after it (last loop residue) by bonding, not by clashing
+_ANCHOR_NEAR = {"C": ("N", "CA"), "CA": ("N",), "O": ("N",)}
+_TARGET_NEAR = {"N": ("C", "O", "CA"), "CA": ("C",), "CD": ("C", "O")}  # CD: proline
 # CA-CA-CA angles from which ideal peptides reach an N-CA-C angle near 111
 # degrees (reachable within about 36 degrees either side), kept a little inside
 _VIRTUAL_MIN, _VIRTUAL_MAX = 85.0, 135.0
