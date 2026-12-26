@@ -366,3 +366,45 @@ def test_fetch_coords_from_charmm_moves_the_model(fresh_charmm):
     np.testing.assert_allclose(
         after - before, np.broadcast_to(shift, before.shape), atol=1e-4
     )
+
+
+def test_arc_loop_minimises_in_charmm(fresh_charmm):
+    """#50: a 3-residue arc loop in 1UBQ, with side chains from fix_chain, loads
+    into CHARMM and minimises to a sane backbone."""
+    import pycharmm
+    import pycharmm.energy as energy
+    import pycharmm.minimize as minimize
+
+    from crimm.Modeller.LoopBuilder import build_arc_loops
+    from crimm.Modeller.TopoFixer import fix_chain
+
+    model = OrganizedModel(parse_structure("1ubq", include_solvent=False).models[0])
+    chain = model.protein[0]
+    for resseq in (30, 31, 32):
+        chain.detach_child((" ", resseq, " "))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        build_arc_loops(chain, inplace=True)
+        TopologyGenerator().generate_model(model, QUIET=True)
+        fix_chain(chain)
+    load(fresh_charmm, model)
+    pycharmm.NonBondedScript(
+        cutnb=14.0,
+        ctonnb=10.0,
+        ctofnb=12.0,
+        eps=1.0,
+        cdie=True,
+        atom=True,
+        vatom=True,
+        fswitch=True,
+        vfswitch=True,
+    ).run()
+    minimize.run_sd(nstep=300, nprint=300)
+    minimize.run_abnr(nstep=500, nprint=500, tolenr=1e-3)
+    energy.show()
+    assert energy.get_total() < 0
+    fresh_charmm.fetch_coords_from_charmm(model)
+    for resseq in range(29, 33):
+        assert chain[resseq]["C"] - chain[resseq + 1]["N"] == pytest.approx(
+            1.34, abs=0.05
+        )
