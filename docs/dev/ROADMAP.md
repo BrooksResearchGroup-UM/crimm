@@ -138,7 +138,7 @@ and the marker is not removed.
 
 | Where | Problem | Fix | Size |
 | --- | --- | --- | --- |
-| #50 `Modeller/LoopBuilder.py:659` (`ArcLoopBuilder.reconstruct_backbone`) | Undefined name `topo`; the method raises `NameError` whenever it runs. `best_backbone` and `min_clashes` in `build` are assigned and never used, so the builder looks unfinished. | Decide whether `ArcLoopBuilder` is finished or removed; if kept, pass in a topology set and add a test. | M |
+| #50 `Modeller/LoopBuilder.py` (`ArcLoopBuilder`) | **Fixed (#50): finished as the last-resort loop builder.** It raised `NameError` (undefined `topo`) whenever it ran, and `build` ignored its own results. Now `build_arc_loops(chain)` bridges every internal gap with a circular arc of backbone atoms that avoids the protein; loops longer than 8 residues warn. | `tests/test_arc_loop_builder.py` | M |
 | #51 `Modeller/CoordManipulator.py:128` (`box_dim`) | `self.coords.ptp(0)`; `ndarray.ptp` was removed in NumPy 2. | `np.ptp(self.coords, axis=0)`. **Done: merged 2026-12-03 (PR #158).** | S |
 | #52 `CoordManipulator.load_entity` | Builds the full N by N distance matrix to find the farthest pair. Memory is quadratic: about 20 GB at 50,000 atoms. Runs even when a PCA method is used and the result is never needed. | Farthest pair over convex-hull vertices (`scipy.spatial.ConvexHull`), computed lazily. **Done: merged 2026-12-03 (PR #174).** | S |
 | #53 `StructEntities/TopoElements.py` (`Dihedral.angle`) | Returns `0.000` for any dihedral. | Implement (this is also TODO 5 below). **Done: merged 2026-12-03 (PR #175), with `Improper.angle`, which had the same stub.** | S |

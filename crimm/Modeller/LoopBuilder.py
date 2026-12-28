@@ -5,6 +5,7 @@ import numpy as np
 import requests
 from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
+from scipy.spatial import cKDTree
 
 from crimm.Fetchers import fetch_alphafold, fetch_rcsb, uniprot_id_query
 from crimm.Modeller.TopoLoader import ResidueTopologySet
@@ -121,21 +122,48 @@ def translate_gaps_with_identical_seqs(chainA, chainB):
 
 
 def report_loops(chain: PolymerChain):
+    """Describe the internal gaps of a chain for :class:`ArcLoopBuilder`: the
+    anchor (residue before the gap) and target (residue after it) backbone
+    coordinates, the missing residue names and their resseqs. Missing termini
+    have nothing to bridge and are left out."""
     res_dict = dict(chain.missing_res)
     loops = []
     for gap in chain.gaps:
         res_ids = sorted(gap)
+        # by sequence number, so a modified (heterogen) neighbor is found too
+        if res_ids[0] - 1 not in chain or res_ids[-1] + 1 not in chain:
+            continue  # a missing terminus
+        anchor, target = chain[res_ids[0] - 1], chain[res_ids[-1] + 1]
+        for residue, names in ((anchor, ("C", "CA")), (target, ("N", "CA"))):
+            absent = [name for name in names if name not in residue]
+            if absent:
+                raise ValueError(
+                    f"Residue {residue.resname} {residue.id[1]} next to the gap "
+                    f"{res_ids[0]}-{res_ids[-1]} lacks backbone atom(s) {absent}"
+                )
         missing_res = [res_dict[res_id] for res_id in res_ids]
-        anchor, target = chain[min(gap) - 1], chain[max(gap) + 1]
         loops.append(
             {
                 "anchor": {"C": anchor["C"].coord, "CA": anchor["CA"].coord},
+                "anchor_atoms": _heavy_atom_coords(anchor),
+                "anchor_id": anchor.id,
                 "loop_res_ids": res_ids,
                 "loop": missing_res,
                 "target": {"N": target["N"].coord, "CA": target["CA"].coord},
+                "target_atoms": _heavy_atom_coords(target),
+                "target_id": target.id,
             }
         )
     return loops
+
+
+def _heavy_atom_coords(residue):
+    """{atom name: coordinates} of a residue's heavy atoms."""
+    return {
+        atom.get_id(): atom.coord
+        for atom in residue.get_atoms()
+        if (atom.element or atom.get_id()[0]) != "H"
+    }
 
 
 def _clean_sequence(sequence):
@@ -1083,171 +1111,524 @@ class ChainLoopBuilder:
 
 
 class ArcLoopBuilder:
-    """
-    Simple loop modeller that builds missing loops as arcs avoiding clashes
-    with existing protein atoms.
+    """Last-resort loop builder: bridges a gap with a circular arc of C-alphas.
+
+    The C-alphas of the missing residues are placed on a circular arc from the
+    anchor C-alpha (the residue before the gap) to the target C-alpha (the
+    residue after it), 3.8 Å apart. N, C and O are placed in ideal trans peptide
+    planes between consecutive C-alphas; the first and last planes contain the
+    anchor's C and the target's N, so the loop is bonded to both, and the planes
+    in between are turned to keep N-CA-C angles near 111 degrees. The arc is
+    swung around the anchor-target axis, and the orientation with the fewest
+    backbone atoms closer than ``CLASH_DIST`` to the rest of the protein (and
+    N-CA-C angles off by more than 25 degrees) is kept. Side chains and
+    hydrogens are not built: generate the topology and run
+    :func:`crimm.Modeller.TopoFixer.fix_chain` afterwards, then minimise.
+
+    The result is a crude placeholder for short loops, not a model of the loop.
+    A loop longer than ``MAX_LOOP_LENGTH`` residues gets a warning; build those
+    from a template or AlphaFold with :class:`ChainLoopBuilder` instead.
+
+    Use :func:`build_arc_loops` to fill every internal gap of a chain.
     """
 
-    def __init__(self, loop, protein_atoms):
+    CA_CA_DIST = 3.8  # distance between consecutive C-alphas (trans peptide)
+    CLASH_DIST = 2.5  # heavy-atom distance below which a contact is a clash
+    MAX_LOOP_LENGTH = 8  # longer loops get a warning
+    N_ROTATIONS = 36  # arc orientations tried around the anchor-target axis
+    BACKBONE = ("N", "CA", "C", "O")
+
+    def __init__(self, loop, protein_atoms, topo=None):
         """
-        start_residue: dict {'C': np.array, 'CA': np.array} of the residue BEFORE loop
-        end_residue:   dict {'N': np.array, 'CA': np.array} of the residue AFTER loop
-        sequence:      string of amino acids in the missing loop
-        protein_atoms: list of np.array coordinates (the 'walls' to avoid)
+        Args:
+            loop: dict for one gap, as returned by :func:`report_loops`:
+                ``anchor`` {'C', 'CA'} and ``target`` {'N', 'CA'} coordinates of
+                the residues before and after the gap, ``loop`` the residue names
+                of the missing residues and ``loop_res_ids`` their resseqs.
+                Optional ``anchor_atoms`` and ``target_atoms`` ({name: coordinates}
+                of the anchor and target residues) make their atoms obstacles too,
+                except the backbone atoms the loop's end residues bond to.
+            protein_atoms: (N, 3) coordinates of the other atoms the loop should
+                avoid (leave the anchor and target residues out).
+            topo: ResidueTopologySet("protein") to take the residue definitions
+                from; loaded if not given.
         """
-        self.topo = ResidueTopologySet("protein")
+        self.topo = topo if topo is not None else ResidueTopologySet("protein")
         self.start = loop["anchor"]
         self.end = loop["target"]
-        self.loop = loop["loop"]
+        self.loop = list(loop["loop"])
+        self.res_ids = list(loop["loop_res_ids"])
+        self.num_residues = len(self.loop)
+        if self.num_residues == 0:
+            raise ValueError("The loop has no residues to build")
+        unknown = sorted({name for name in self.loop if name not in self.topo})
+        if unknown:
+            raise ValueError(
+                f"No topology definition for loop residue(s) {unknown} "
+                f"(resseq {self.res_ids[0]}-{self.res_ids[-1]}); ArcLoopBuilder "
+                "builds standard amino acids only."
+            )
+        if self.num_residues > self.MAX_LOOP_LENGTH:
+            warnings.warn(
+                f"Loop of {self.num_residues} residues (resseq {self.res_ids[0]}-"
+                f"{self.res_ids[-1]}) is longer than {self.MAX_LOOP_LENGTH}: "
+                "ArcLoopBuilder is meant for short loops and only places a crude "
+                "arc. Build it from a template or AlphaFold (ChainLoopBuilder) if "
+                "you can."
+            )
+        protein_atoms = np.asarray(protein_atoms, dtype=float).reshape(-1, 3)
         self.protein_atoms = protein_atoms
-        self.num_residues = len(loop["loop"])
-        self.res_ids = loop["loop_res_ids"]
-        # Standard geometries for approximations
-        self.CA_CA_DIST = 3.8  # Avg distance between Alpha Carbons
-        self.CLASH_DIST = 1.8  # Min distance to existing atoms
+        self._tree = cKDTree(protein_atoms) if len(protein_atoms) else None
+        # atoms of the residues on either side, each with the loop atoms it is
+        # (nearly) bonded to: (coordinates, loop residue index, loop atom names)
+        self._endpoint_atoms = []
+        last = self.num_residues - 1
+        for key, res_index, near in (
+            ("anchor_atoms", 0, _ANCHOR_NEAR),
+            ("target_atoms", last, _TARGET_NEAR),
+        ):
+            for name, coord in loop.get(key, {}).items():
+                self._endpoint_atoms.append(
+                    (np.asarray(coord, dtype=float), res_index, near.get(name, ()))
+                )
+        self.n_clashes = None  # of the arc built, set by build()
 
-    def get_bezier_point(self, t, p0, p1, p2):
-        """
-        Quadratic Bezier formula: B(t) = (1-t)^2 * P0 + 2(1-t)t * P1 + t^2 * P2
-        """
-        return (1 - t) ** 2 * p0 + 2 * (1 - t) * t * p1 + t**2 * p2
+    def _arc_angle(self, chord_len, n_steps):
+        """Angle a circular arc subtends at its centre when ``n_steps`` chords of
+        3.8 Å join two points ``chord_len`` apart, or None if they are too far
+        apart to be joined."""
+        ratio = chord_len / self.CA_CA_DIST
+        if ratio >= n_steps:
+            return None
 
-    def generate_ca_trace(self, apex_point):
-        """
-        Generates C-alpha coordinates along the Bezier curve defined by
-        Start, Apex, and End.
-        """
-        p0 = self.start["CA"]
-        p2 = self.end["CA"]
-        p1 = apex_point
+        def span(theta):
+            # end-to-end distance in units of 3.8 Å; falls from n_steps to 0
+            return np.sin(theta / 2) / np.sin(theta / (2 * n_steps))
 
-        ca_coords = []
-        # We need N+2 points (Start + N loop residues + End) to interpolate correctly
-        # We only return the N loop residues.
-        steps = self.num_residues + 1
+        low, high = 1e-9, 2 * np.pi - 1e-9
+        for _ in range(60):
+            mid = (low + high) / 2
+            if span(mid) > ratio:
+                low = mid
+            else:
+                high = mid
+        return (low + high) / 2
 
-        for i in range(1, steps):
-            t = i / steps
-            coord = self.get_bezier_point(t, p0, p1, p2)
-            ca_coords.append(coord)
+    def _arc(self, start, end, n_inner, direction):
+        """``n_inner`` points 3.8 Å apart on the circular arc from ``start`` to
+        ``end`` that bulges along ``direction``; evenly spaced on the straight
+        line if the ends are too far apart."""
+        chord = end - start
+        chord_len = np.linalg.norm(chord)
+        n_steps = n_inner + 1
+        theta = self._arc_angle(chord_len, n_steps)
+        if theta is None or chord_len < 1e-6:
+            return [start + chord * i / n_steps for i in range(1, n_steps)]
+        axis = chord / chord_len
+        bulge = direction - np.dot(direction, axis) * axis
+        bulge /= np.linalg.norm(bulge)
+        radius = chord_len / (2 * np.sin(theta / 2))
+        centre = start + chord / 2 - bulge * radius * np.cos(theta / 2)
+        phis = np.linspace(-theta / 2, theta / 2, n_steps + 1)[1:-1]
+        return [
+            centre + radius * (np.cos(phi) * bulge + np.sin(phi) * axis) for phi in phis
+        ]
 
-        return ca_coords
+    @staticmethod
+    def _circle_points(centre_a, radius_a, centre_b, radius_b, near, n_points=12):
+        """Points of the circle at ``radius_a`` from ``centre_a`` and ``radius_b``
+        from ``centre_b``: the one closest to ``near`` first, then ``n_points``
+        evenly spaced from it."""
+        axis = centre_b - centre_a
+        dist = np.linalg.norm(axis)
+        axis = axis / dist
+        along = (dist**2 + radius_a**2 - radius_b**2) / (2 * dist)
+        rho = np.sqrt(max(radius_a**2 - along**2, 0.0))
+        centre = centre_a + along * axis
+        toward = near - centre
+        toward = toward - np.dot(toward, axis) * axis
+        if np.linalg.norm(toward) < 1e-6:
+            toward = _perpendicular(axis)
+        u = toward / np.linalg.norm(toward)
+        v = np.cross(axis, u)
+        angles = np.linspace(0, 2 * np.pi, n_points, endpoint=False)
+        return [centre + rho * (np.cos(t) * u + np.sin(t) * v) for t in angles]
+
+    @staticmethod
+    def _virtual_angle_penalty(all_cas):
+        """How far the CA-CA-CA angles of the loop C-alphas fall outside the
+        range in which an N-CA-C angle near 111 degrees can be reached."""
+        penalty = 0.0
+        for i in range(1, len(all_cas) - 1):
+            tau = _angle(all_cas[i - 1], all_cas[i], all_cas[i + 1])
+            penalty += max(0.0, _VIRTUAL_MIN - tau) + max(0.0, tau - _VIRTUAL_MAX)
+        return penalty
+
+    def generate_ca_trace(self, direction):
+        """The best C-alpha trace on the arc that bulges along ``direction``;
+        see :meth:`generate_ca_traces`."""
+        return self.generate_ca_traces(direction, keep=1)[0]
+
+    def generate_ca_traces(self, direction, keep=4):
+        """C-alphas of the loop residues on an arc that bulges along
+        ``direction`` (a unit vector perpendicular to the anchor-target axis).
+
+        The first C-alpha lies where an ideal peptide from the anchor's CA and C
+        can put it (a circle), the last where an ideal peptide to the target's N
+        and CA can; the others lie on the arc between them, 3.8 Å apart. Of the
+        points tried on the two circles, the ``keep`` pairs whose CA-CA-CA angles
+        best allow ideal backbone angles, and that stay closest to the arc, are
+        returned, best first."""
+        start, end = self.start["CA"], self.end["CA"]
+        guide = self._arc(start, end, self.num_residues, direction)
+        # one or two residues have no arc between the junctions to absorb an
+        # unsuitable pair, so try the junction circles more finely
+        n_points = {1: 72, 2: 36}.get(self.num_residues, 12)
+        firsts = self._circle_points(
+            start, _CA_CA, self.start["C"], _C_TO_NEXT_CA, guide[0], n_points
+        )
+        if self.num_residues == 1:
+            lasts = [None]
+        else:
+            lasts = self._circle_points(
+                end, _CA_CA, self.end["N"], _CA_TO_NEXT_N, guide[-1], n_points
+            )
+        candidates = []
+        for first in firsts:
+            for last in lasts:
+                if last is None:
+                    trace = [first]
+                    # the one residue must also reach the target's peptide
+                    stretch = abs(np.linalg.norm(end - first) - _CA_CA) + abs(
+                        np.linalg.norm(self.end["N"] - first) - _CA_TO_NEXT_N
+                    )
+                else:
+                    inner = self._arc(first, last, self.num_residues - 2, direction)
+                    trace = [first, *inner, last]
+                    span = np.linalg.norm(last - first)
+                    if self.num_residues == 2:  # the two must be 3.8 Å apart
+                        stretch = abs(span - self.CA_CA_DIST)
+                    else:
+                        stretch = max(
+                            0.0, span - (self.num_residues - 1) * self.CA_CA_DIST
+                        )
+                cost = (
+                    10 * stretch
+                    + self._virtual_angle_penalty([start, *trace, end])
+                    + 0.1 * np.linalg.norm(first - guide[0])
+                    + (0.0 if last is None else 0.1 * np.linalg.norm(last - guide[-1]))
+                )
+                candidates.append((cost, len(candidates), trace))
+        candidates.sort(key=lambda item: item[:2])
+        return [trace for _, _, trace in candidates[:keep]]
+
+    @staticmethod
+    def _peptide_atoms(ca_i, ca_next, plane_dir):
+        """C and O of residue i and N of residue i+1 in an ideal trans peptide
+        plane between two C-alphas; ``plane_dir`` sets which side of the CA-CA
+        axis the carbonyl C lies on."""
+        axis = ca_next - ca_i
+        dist = np.linalg.norm(axis)
+        x = axis / dist
+        y = plane_dir - np.dot(plane_dir, x) * x
+        if np.linalg.norm(y) < 1e-6:
+            y = _perpendicular(x)
+        y /= np.linalg.norm(y)
+        scale = dist / _CA_CA
+        return {
+            name: ca_i
+            + _IDEAL_PEPTIDE[name][0] * scale * x
+            + _IDEAL_PEPTIDE[name][1] * y
+            for name in ("C", "O", "N+")
+        }
+
+    def _peptide_choices(self, ca_i, ca_next, n_turns=36):
+        """The ideal peptides between two loop C-alphas turned to ``n_turns``
+        positions about their axis: arrays of C, O and N+ coordinates."""
+        x = (ca_next - ca_i) / np.linalg.norm(ca_next - ca_i)
+        u = _perpendicular(x)
+        v = np.cross(x, u)
+        choices = [
+            self._peptide_atoms(ca_i, ca_next, u * np.cos(t) + v * np.sin(t))
+            for t in np.linspace(0, 2 * np.pi, n_turns, endpoint=False)
+        ]
+        return {name: np.array([c[name] for c in choices]) for name in ("C", "O", "N+")}
+
+    def _turn_peptides(self, all_cas, first, last):
+        """Turn the peptides between loop C-alphas so the N-CA-C angles are as
+        close to 111 degrees as they can be (dynamic programming over the turns;
+        the first and last peptides are fixed). Returns one dict of C, O, N+ per
+        peptide."""
+        n_planes = len(all_cas) - 1
+        planes = [{name: first[name][None] for name in first}]
+        for i in range(1, n_planes - 1):
+            planes.append(self._peptide_choices(all_cas[i], all_cas[i + 1]))
+        planes.append({name: last[name][None] for name in last})
+
+        def angle_cost(n_coords, ca, c_coords):
+            v1 = n_coords - ca
+            v2 = c_coords - ca
+            v1 = v1 / np.linalg.norm(v1, axis=1, keepdims=True)
+            v2 = v2 / np.linalg.norm(v2, axis=1, keepdims=True)
+            cos = np.clip(v1 @ v2.T, -1.0, 1.0)
+            return (np.degrees(np.arccos(cos)) - _N_CA_C) ** 2
+
+        # residue i (CA all_cas[i]) takes N from plane i-1 and C from plane i
+        cost = np.zeros(1)
+        back = []
+        for i in range(1, n_planes):
+            step = angle_cost(planes[i - 1]["N+"], all_cas[i], planes[i]["C"])
+            total = cost[:, None] + step
+            back.append(np.argmin(total, axis=0))
+            cost = np.min(total, axis=0)
+        choice = [0]  # the last plane has a single choice
+        for pointers in reversed(back):
+            choice.append(int(pointers[choice[-1]]))
+        choice.reverse()
+        return [
+            {name: planes[i][name][k] for name in ("C", "O", "N+")}
+            for i, k in enumerate(choice)
+        ]
+
+    def backbone_coords(self, ca_trace):
+        """N, CA, C and O coordinates of each loop residue on the C-alpha trace.
+        The first and last peptide planes contain the anchor's C and the
+        target's N; the ones in between are turned to keep the N-CA-C angles
+        near 111 degrees."""
+        all_cas = [self.start["CA"], *ca_trace, self.end["CA"]]
+        first = self._peptide_atoms(
+            all_cas[0], all_cas[1], self.start["C"] - self.start["CA"]
+        )
+        # N+ lies on the -y side of the ideal plane
+        last = self._peptide_atoms(
+            all_cas[-2], all_cas[-1], -(self.end["N"] - self.end["CA"])
+        )
+        peptides = self._turn_peptides(all_cas, first, last)
+        return [
+            {
+                "N": peptides[i]["N+"],
+                "CA": np.array(all_cas[i + 1]),
+                "C": peptides[i + 1]["C"],
+                "O": peptides[i + 1]["O"],
+            }
+            for i in range(self.num_residues)
+        ]
 
     def reconstruct_backbone(self, ca_trace):
-        """
-        Simple heuristic to place N and C atoms relative to the C-alphas.
-        Since this is an *initial* conformation, we place them on the vectors
-        connecting the C-alphas.
-        """
-        full_loop = []
-
-        # Include anchors for vector calculation
-        all_cas = [self.start["CA"]] + ca_trace + [self.end["CA"]]
-
-        for i in range(self.num_residues):
-            # Indices in all_cas: Current residue is i+1
-            prev_ca = all_cas[i]
-            curr_ca = all_cas[i + 1]
-            next_ca = all_cas[i + 2]
-
-            # Place N approx 1/3 way from Prev_CA to Curr_CA
-            vec_n = curr_ca - prev_ca
-            n_coord = prev_ca + vec_n * 0.76  # 0.76 is roughly (dist(CA-N) / 3.8)
-
-            # Place C approx 1/3 way from Curr_CA to Next_CA
-            vec_c = next_ca - curr_ca
-            c_coord = curr_ca + vec_c * 0.39  # 0.39 is roughly (dist(CA-C) / 3.8)
-
-            coord_dict = {
-                "N": np.array(n_coord),
-                "CA": np.array(curr_ca),
-                "C": np.array(c_coord),
-            }
-            resname = self.loop[i]
-            residue = topo[resname].create_residue_from_coord_dict(
-                coord_dict, resseq=self.res_ids[i]
+        """Loop residues with backbone atoms (N, CA, C, O) on the C-alpha trace
+        (see :meth:`backbone_coords`)."""
+        return [
+            self.topo[resname].create_residue_from_coord_dict(coords, resseq=resseq)
+            for resname, resseq, coords in zip(
+                self.loop, self.res_ids, self.backbone_coords(ca_trace)
             )
-            full_loop.append(residue)
+        ]
 
-        return full_loop
+    def _score(self, backbone):
+        """Score of a backbone (residues or coordinate dicts), lower is better:
+        (backbone atoms closer than CLASH_DIST to the protein plus residues whose
+        N-CA-C angle is off by more than 25 degrees, total angle deviation,
+        minus the closest distance to the protein)."""
+        coords = [
+            {
+                name: np.asarray(
+                    res[name].coord if hasattr(res, "get_atoms") else res[name]
+                )
+                for name in self.BACKBONE
+            }
+            for res in backbone
+        ]
+        deviations = [
+            abs(_angle(res["N"], res["CA"], res["C"]) - _N_CA_C) for res in coords
+        ]
+        n_clashes, closest = self._clashes(coords)
+        n_bad = sum(dev > 25 for dev in deviations)
+        return n_clashes + n_bad, round(sum(deviations)), -closest
+
+    def _clashes(self, coords):
+        """(number of backbone atoms closer than CLASH_DIST to the protein,
+        closest distance)."""
+        points = np.array([res[name] for res in coords for name in self.BACKBONE])
+        if self._tree is not None:
+            distances, _ = self._tree.query(points)
+        else:
+            distances = np.full(len(points), np.inf)
+        n_names = len(self.BACKBONE)
+        for coord, res_index, bonded in self._endpoint_atoms:
+            to_atom = np.linalg.norm(points - coord, axis=1)
+            for k, name in enumerate(self.BACKBONE):
+                if name in bonded:
+                    to_atom[res_index * n_names + k] = np.inf
+            distances = np.minimum(distances, to_atom)
+        return int(np.sum(distances < self.CLASH_DIST)), float(distances.min())
 
     def check_clashes(self, backbone):
-        """Returns True if any atom in the new backbone hits the protein."""
-        for res in backbone:
-            for atom_type in ["N", "CA", "C"]:
-                coord = res[atom_type].coord
-                for p_atom in self.protein_atoms:
-                    if np.linalg.norm(coord - p_atom) < self.CLASH_DIST:
-                        return True
-        return False
+        """Return True if any backbone atom is closer than CLASH_DIST to the
+        protein."""
+        coords = [
+            {name: np.asarray(res[name].coord) for name in self.BACKBONE}
+            for res in backbone
+        ]
+        return self._clashes(coords)[0] > 0
 
     def build(self):
-        # 1. Define the Axis (Chord)
-        start_pt = self.start["CA"]
-        end_pt = self.end["CA"]
-        chord_vec = end_pt - start_pt
-        chord_len = np.linalg.norm(chord_vec)
-        midpoint = start_pt + (chord_vec / 2.0)
+        """Return the loop residues (backbone atoms only) on the least clashing
+        arc. The residues are not added to any chain."""
+        start, end = self.start["CA"], self.end["CA"]
+        chord = end - start
+        chord_len = np.linalg.norm(chord)
+        if chord_len < 1e-6:
+            raise ValueError("The anchor and target C-alphas coincide")
+        too_far = self._arc_angle(chord_len, self.num_residues + 1) is None
+        if too_far:
+            warnings.warn(
+                f"The anchor and target C-alphas of loop {self.res_ids[0]}-"
+                f"{self.res_ids[-1]} are {chord_len:.1f} Å apart, more than "
+                f"{self.num_residues} residues can span: the loop is placed on the "
+                "straight line between them, with stretched bonds."
+            )
+        axis = chord / chord_len
+        reference = np.array([0.0, 0.0, 1.0])
+        if abs(np.dot(axis, reference)) > 0.9:
+            reference = np.array([1.0, 0.0, 0.0])
+        v = np.cross(axis, reference)
+        v /= np.linalg.norm(v)
+        w = np.cross(axis, v)
 
-        # 2. Determine Loop Height
-        # The loop must be longer than the chord.
-        # Approx length of loop = Num_Residues * 3.8
-        target_len = self.num_residues * self.CA_CA_DIST
+        best, best_score = None, None
+        for angle in np.linspace(0, 2 * np.pi, self.N_ROTATIONS, endpoint=False):
+            direction = v * np.cos(angle) + w * np.sin(angle)
+            for trace in self.generate_ca_traces(direction):
+                coords = self.backbone_coords(trace)
+                score = self._score(coords)
+                if best_score is None or score < best_score:
+                    best, best_score = (trace, coords), score
+        trace, coords = best
+        if not too_far:
+            all_cas = [start, *trace, end]
+            spacing = [
+                float(np.linalg.norm(b - a)) for a, b in zip(all_cas, all_cas[1:])
+            ]
+            off = [d for d in spacing if abs(d - self.CA_CA_DIST) > 0.15]
+            if off:
+                warnings.warn(
+                    f"Loop {self.res_ids[0]}-{self.res_ids[-1]} could not be "
+                    "joined with ideal peptides: CA-CA distances "
+                    f"{[round(d, 2) for d in spacing]} Å. Minimise before use."
+                )
+        self.n_clashes = self._clashes(coords)[0]
+        if self.n_clashes:
+            warnings.warn(
+                f"No clash-free arc for loop {self.res_ids[0]}-{self.res_ids[-1]}: "
+                f"{self.n_clashes} backbone atom(s) are closer than "
+                f"{self.CLASH_DIST} Å to the protein. Minimise before use."
+            )
+        return self.reconstruct_backbone(trace)
 
-        if target_len < chord_len:
-            print("Warning: Sequence too short to bridge gap. Stretching straight.")
-            h = 0.1
-        else:
-            # Approx height calculation (Pythagoras on the triangle approximation)
-            # This is a heuristic estimation for Bezier control point height
-            h = np.sqrt((target_len / 2.0) ** 2 - (chord_len / 2.0) ** 2) * 1.5
 
-        # 3. Define Perpendicular Vectors for Rotation
-        # We need an arbitrary vector perpendicular to the chord to start rotating
-        # Try Z-axis, if chord is Z-axis, try X-axis
-        arbitrary = np.array([0, 0, 1])
-        if np.allclose(chord_vec / chord_len, arbitrary):
-            arbitrary = np.array([1, 0, 0])
+def _ideal_peptide():
+    """C, O, N(i+1) and CA(i+1) of an ideal trans peptide in the frame of CA(i):
+    x along CA(i)->CA(i+1), y in the peptide plane on the side of C."""
 
-        # Gram-Schmidt process to get a true perpendicular vector
-        perp_vec = np.cross(chord_vec, arbitrary)
-        perp_vec = perp_vec / np.linalg.norm(perp_vec)
+    def rotate(vec, degrees):
+        a = np.radians(degrees)
+        return np.array(
+            [
+                vec[0] * np.cos(a) - vec[1] * np.sin(a),
+                vec[0] * np.sin(a) + vec[1] * np.cos(a),
+            ]
+        )
 
-        # 4. Swing the Loop (Rotate 0 to 360 degrees)
-        best_backbone = None
-        min_clashes = float("inf")
+    ca = np.zeros(2)
+    c = np.array([1.52, 0.0])
+    to_ca = (ca - c) / 1.52
+    n = c + 1.33 * rotate(to_ca, 116.2)  # CA-C-N
+    o = c + 1.23 * rotate(to_ca, -120.5)  # CA-C-O, opposite N
+    to_c = (c - n) / 1.33
+    ca_next = n + 1.46 * rotate(to_c, -121.7)  # C-N-CA, trans
+    x = ca_next / np.linalg.norm(ca_next)
+    y = np.array([-x[1], x[0]])
+    if np.dot(c, y) < 0:
+        y = -y
+    return {
+        name: (float(np.dot(pos, x)), float(np.dot(pos, y)))
+        for name, pos in (("C", c), ("O", o), ("N+", n), ("CA+", ca_next))
+    }
 
-        # We test 36 angles (every 10 degrees)
-        for angle in np.linspace(0, 2 * np.pi, 36):
-            # Rotate the perpendicular vector around the chord vector
-            # (Rodrigues' rotation formula or simple trig reconstruction)
 
-            # Simplified rotation logic:
-            # Create a local coordinate system at the midpoint
-            # u = chord (normalized), v = perp, w = cross(u, v)
-            u = chord_vec / chord_len
-            v = perp_vec
-            w = np.cross(u, v)
+_IDEAL_PEPTIDE = _ideal_peptide()
+_CA_CA = float(np.hypot(*_IDEAL_PEPTIDE["CA+"]))  # 3.80 Å
+_C_TO_NEXT_CA = float(np.hypot(_CA_CA - _IDEAL_PEPTIDE["C"][0], _IDEAL_PEPTIDE["C"][1]))
+_CA_TO_NEXT_N = float(np.hypot(*_IDEAL_PEPTIDE["N+"]))
+_N_CA_C = 111.0  # degrees
+# Loop atoms within about 2.5 Å of an atom of the residue before the gap (first
+# loop residue) or after it (last loop residue) by bonding, not by clashing
+_ANCHOR_NEAR = {"C": ("N", "CA"), "CA": ("N",), "O": ("N",)}
+_TARGET_NEAR = {"N": ("C", "O", "CA"), "CA": ("C",), "CD": ("C", "O")}  # CD: proline
+# CA-CA-CA angles from which ideal peptides reach an N-CA-C angle near 111
+# degrees (reachable within about 36 degrees either side), kept a little inside
+_VIRTUAL_MIN, _VIRTUAL_MAX = 85.0, 135.0
 
-            # Rotated direction
-            rot_dir = v * np.cos(angle) + w * np.sin(angle)
 
-            # The "Apex" (Control Point) for the Bezier curve
-            apex = midpoint + (rot_dir * h)
+def _perpendicular(axis):
+    """A unit vector perpendicular to ``axis``."""
+    reference = np.array([0.0, 0.0, 1.0])
+    if abs(np.dot(axis, reference)) > 0.9 * np.linalg.norm(axis):
+        reference = np.array([1.0, 0.0, 0.0])
+    perp = np.cross(axis, reference)
+    return perp / np.linalg.norm(perp)
 
-            # Generate the trace
-            ca_trace = self.generate_ca_trace(apex)
 
-            # Build full atoms
-            backbone = self.reconstruct_backbone(ca_trace)
+def _angle(a, b, c):
+    """Angle a-b-c in degrees."""
+    v1, v2 = a - b, c - b
+    cos = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+    return float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
 
-            # Check collisions
-            if not self.check_clashes(backbone):
-                print(f"Found clear path at angle {int(np.degrees(angle))} degrees!")
-                return backbone
 
-        print("Could not find clash-free path. Returning best guess (0 degrees).")
-        # In a real scenario, you might return the path with minimum clashes
-        # Re-generate base case
-        apex = midpoint + (perp_vec * h)
-        return self.reconstruct_backbone(self.generate_ca_trace(apex))
+def _chain_heavy_coords(residues):
+    return [
+        atom.coord
+        for residue in residues
+        for atom in residue.get_atoms()
+        if (atom.element or atom.get_id()[0]) != "H"
+    ]
+
+
+def build_arc_loops(chain: PolymerChain, inplace=False, topo=None) -> PolymerChain:
+    """Fill every internal gap of a protein chain with :class:`ArcLoopBuilder`,
+    the last resort when no template or AlphaFold model can supply the loop.
+
+    Each gap is bridged by a circular arc of backbone atoms (N, CA, C, O) that
+    avoids the rest of the model, the loops built before it included. Missing
+    termini are left alone. A loop longer than 8 residues gets a warning. Generate
+    the topology and run ``fix_chain`` afterwards to build side chains and
+    hydrogens, then minimise.
+
+    Args:
+        chain: protein chain with ``reported_res`` (to know the missing residues)
+        inplace: modify ``chain`` itself instead of a copy. Default is False.
+        topo: ResidueTopologySet("protein"); loaded if not given
+
+    Returns:
+        The chain with the loops built.
+    """
+    if topo is None:
+        topo = ResidueTopologySet("protein")
+    model = chain.parent
+    others = []
+    if model is not None:
+        others = _chain_heavy_coords(
+            residue for other in model if other is not chain for residue in other
+        )
+    work = chain if inplace else chain.copy()
+    for loop in report_loops(work):
+        anchor_id, target_id = loop["anchor_id"], loop["target_id"]
+        walls = others + _chain_heavy_coords(
+            residue for residue in work if residue.id not in (anchor_id, target_id)
+        )
+        residues = ArcLoopBuilder(loop, walls, topo=topo).build()
+        for residue in residues:
+            work.add(residue)
+        work.sort_residues()
+    return work
