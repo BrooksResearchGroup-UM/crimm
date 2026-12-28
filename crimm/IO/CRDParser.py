@@ -169,7 +169,16 @@ class CRDParser:
         cur_resnum = None
         chain_id_dict = {}
         for entry in entries:
-            if entry.segid != cur_segid:
+            # Without segids, a segment ends where the RESID numbering restarts
+            # (RESNO counts on across segments); otherwise residues of two
+            # segments that share a RESID would be merged into one.
+            restarts = (
+                not entry.segid
+                and cur_resnum is not None
+                and entry.resnum != cur_resnum
+                and entry.resid <= cur_resid
+            )
+            if entry.segid != cur_segid or restarts:
                 cur_segid = entry.segid
                 sb.init_seg(cur_segid)
                 chain_id = self.determine_chain_id(len(chain_id_dict))

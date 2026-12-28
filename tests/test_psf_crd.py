@@ -673,6 +673,28 @@ def test_crd_parser_reads_blank_segids(shared_prepared, tmp_path, extended):
     assert blank_coords == pytest.approx(full_coords)
 
 
+def test_crd_parser_splits_blank_segid_segments_where_resid_restarts(
+    shared_prepared, tmp_path
+):
+    """From the Macroscope review of #221: two blank-segid segments that share
+    RESIDs are kept apart by the RESID numbering restarting."""
+    text = _blank_segid_columns(get_crd_str(shared_prepared("1crn")), True)
+    lines = text.splitlines(keepends=True)
+    first_atom = next(i for i, line in enumerate(lines) if not line.startswith("*")) + 1
+    header, atoms = lines[:first_atom], lines[first_atom:]
+    n_atoms, n_res = len(atoms), int(atoms[-1][10:20])
+    copy = [
+        f"{int(line[:10]) + n_atoms:>10d}{int(line[10:20]) + n_res:>10d}" + line[20:]
+        for line in atoms
+    ]
+    header[-1] = f"{2 * n_atoms:>10d}  EXT\n"
+    path = tmp_path / "two.crd"
+    path.write_text("".join(header + atoms + copy))
+    chains = list(CRDParser(QUIET=True).get_structure(str(path)).get_chains())
+    assert [len(chain) for chain in chains] == [n_res, n_res]
+    assert sum(len(list(chain.get_atoms())) for chain in chains) == 2 * n_atoms
+
+
 def test_crd_parser_reads_both_formats_alike(shared_prepared, tmp_path):
     model = shared_prepared("1crn")
     parsed = {}
