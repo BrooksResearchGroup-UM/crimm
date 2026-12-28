@@ -116,6 +116,10 @@ installed on this repository, and people review afterwards, in batches.
   `docs/dev/ROADMAP.md` alone (it gets one `documentation` pull request per batch). Before a
   batch goes to the owner, the agent merges its branches locally and runs the test layers CI
   does not run (`-m "pycharmm or cgenff"`) on the result.
+- **Known-bug tests, one file per bug.** The `xfail(strict=True)` test for a bug found but
+  not fixed goes in `tests/known_bugs/test_bug_<issue>.py`, alone. The fix deletes that file
+  and moves the test, without its marker, to the module it belongs to. Removing neighbouring
+  tests from one shared file always conflicts, so two such fixes could not merge together.
 - **Stan's files follow the same rules** (since 2026-11-21; before, they waited for his
   approval). Since 2026-11-25 the project maintains them and `CODEOWNERS` no longer names
   him. Keep changes to them in their own pull request all the same.
