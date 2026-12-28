@@ -5,7 +5,7 @@ run ``pytest tests/test_golden.py --update-golden`` and commit the regenerated f
 ``CHANGELOG.md`` entry; the changed bytes then show in the pull request.
 
 Golden files must not encode known bugs. Each of these fixes adds its file:
-the 1CRN PSF waits for #112, 1BNA for #45. 3PTB is written with
+1BNA waits for #45. 3PTB is written with
 ``drop_untyped_chains=True``: its benzamidine has no topology without CGenFF (#46).
 """
 
@@ -23,7 +23,7 @@ from conftest import DATA_DIR
 from crimm.IO import CRDParser, get_crd_str, get_psf_str
 
 GOLDEN_DIR = DATA_DIR / "golden"
-PSF_IDS = ["1ubq", "2igd", "3ptb"]
+PSF_IDS = ["1ubq", "1crn", "2igd", "3ptb"]
 CRD_IDS = ["1ubq", "1crn", "2igd", "3ptb"]
 
 

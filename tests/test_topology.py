@@ -273,21 +273,7 @@ def test_backbone_phi_psi_match_biopython(shared_prepared):
     assert n_checked == len(residues) - 2
 
 
-DISULFIDE_DIHEDRALS = pytest.mark.xfail(
-    strict=True,
-    reason="#112: disulfide cysteines get N/C-CA-CB-SG twice and lack HB-CB-SG-SG",
-)
-
-
-@pytest.mark.parametrize(
-    "pdb_id",
-    [
-        pytest.param(pdb_id, marks=DISULFIDE_DIHEDRALS)
-        if pdb_id in ("1crn", "3ptb")
-        else pdb_id
-        for pdb_id in ALL_IDS
-    ],
-)
+@pytest.mark.parametrize("pdb_id", ALL_IDS)
 def test_no_dihedral_is_listed_twice(shared_prepared, pdb_id):
     seen = set()
     duplicated = []
@@ -570,3 +556,24 @@ def test_generate_model_checks_segids_before_changing_anything(organized_model):
     with pytest.raises(ValueError, match="ends in a digit"):
         TopologyGenerator().generate_model(model, QUIET=True)
     assert model.protein[0].topology is None
+
+
+@pytest.mark.parametrize("pdb_id", ["1crn", "3ptb"])
+def test_disulfide_dihedrals_match_the_disu_patch(shared_prepared, pdb_id):
+    """#112: across each SG-SG bond, CHARMM's DISU patch with AUTOgenerate gives
+    X-CB-SG-SG' for X in CA, HB1, HB2 on both sides, and CB-SG-SG'-CB'."""
+    model = shared_prepared(pdb_id)
+    across = set()
+    for dihedral in model.topology.dihedrals:
+        names = [a.name for a in dihedral]
+        residues = {id(a.parent) for a in dihedral}
+        if len(residues) == 2 and names.count("SG") >= 2:
+            if names[1:3] == ["SG", "SG"]:
+                across.add("CB-SG-SG-CB")
+            else:
+                key = names if names[2] == "SG" else names[::-1]
+                across.add("-".join(key))
+    assert across == {"CA-CB-SG-SG", "HB1-CB-SG-SG", "HB2-CB-SG-SG", "CB-SG-SG-CB"}
+    n_bonds = len(model.connect_atoms["disulf"])
+    disu = model.topology.disulfide_topology.dihedrals
+    assert len(disu) == 7 * n_bonds

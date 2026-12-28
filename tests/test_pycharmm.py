@@ -30,18 +30,10 @@ pytestmark = pytest.mark.pycharmm
 
 ENERGY_TERMS = ("BOND", "ANGL", "UREY", "DIHE", "IMPR", "CMAP", "VDW", "ELEC")
 
-DISULFIDE_DIHEDRALS = pytest.mark.xfail(
-    strict=True,
-    reason="#112: disulfide cysteines get N/C-CA-CB-SG twice and lack HB-CB-SG-SG",
-)
-
 # (pdb_id, C-terminal patch). 1CRN uses CTER: the default CT3 cap is built onto the
 # Arg10-Asn46 salt bridge (docs/dev/PDB_PREP_LOG.md). None keeps the default.
 CASES = [("1crn", "CTER"), ("1ubq", None), ("2igd", None)]
-CASES_VS_GENERATED = [
-    pytest.param(*CASES[0], marks=DISULFIDE_DIHEDRALS),
-    *CASES[1:],
-]
+CASES_VS_GENERATED = CASES
 
 
 @pytest.fixture(scope="module")
