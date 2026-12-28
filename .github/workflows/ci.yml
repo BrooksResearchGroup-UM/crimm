@@ -1,4 +1,5 @@
-# Lint and offline tests on every pull request to master and every push to master.
+# Lint and offline tests on every pull request to master, every merge-queue group and every
+# push to master.
 # CHARMM, pyCHARMM, CGenFF and network tests are not run here (they are deselected by the
 # pytest markers in pyproject.toml); a maintainer runs them by hand before a release.
 name: CI
@@ -6,6 +7,9 @@ name: CI
 on:
   pull_request:
     branches: ["master"]
+  # The merge queue tests each group on a gh-readonly-queue/master/... branch and waits for
+  # all-green there; without this trigger a queued group would wait forever.
+  merge_group:
   push:
     branches: ["master"]
   workflow_dispatch:
