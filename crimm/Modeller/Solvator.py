@@ -7,6 +7,7 @@ import os
 import random
 import warnings
 from dataclasses import dataclass
+from itertools import product
 from random import choices
 from typing import Optional, Tuple
 
@@ -41,6 +42,7 @@ BOXWIDTH = 18.662  # water unit cube width
 WATER_MOLARITY = (
     55.5  # Molar concentration of pure water at 298K (often approximated as 56)
 )
+MIN_OO_DISTANCE = 2.4  # Å between water oxygens
 AVOGADRO = 6.02214076e23  # mol^-1
 NM3_TO_L = 1e-24  # nm³ to liters conversion
 A3_TO_NM3 = 1e-3  # Å³ to nm³ conversion
@@ -203,6 +205,22 @@ def _cell_extents(points, kind):
 
 
 ## TODO(#65): deal with atom serial number > 99999 for larger structures (e.g. 1A8I)
+def _image_indices(coords, lattice, gap):
+    """Half of the nonzero translations that can put atoms within gap (Å)."""
+    inverse = np.linalg.inv(lattice)
+    limits = np.ptp(coords @ inverse, axis=0) + gap * np.linalg.norm(inverse, axis=0)
+    # A pair within gap projects within these bounds onto every reciprocal axis.
+    ranges = [range(-int(n), int(n) + 1) for n in limits]
+    return np.array([i for i in product(*ranges) if i > (0, 0, 0)], dtype=int).reshape(
+        -1, 3
+    )
+
+
+def _frame(kind):
+    """Unit translations in CHARMM's symmetric frame, as row vectors."""
+    return _LATTICES.get(kind, np.eye(3)) @ _TO_CHARMM.get(kind, np.eye(3))
+
+
 class Solvator:
     """Solvates a Structure, Model, or Chain level entity with water molecules.
     The solvated entity will be returned as a Model level entity. The solvated
@@ -870,14 +888,6 @@ class Solvator:
 
         Returns water molecules as array of shape (N_waters, 3, 3).
         """
-        from crimm.Modeller.CrystalSDF import (
-            sdf_cube,
-            sdf_hexagonal,
-            sdf_orthorhombic,
-            sdf_rhombic_dodecahedron,
-            sdf_truncated_octahedron,
-        )
-
         # Determine grid dimensions based on crystal type
         if self.box_type == "cube":
             grid_dims = self.box_dims
@@ -920,51 +930,56 @@ class Solvator:
         # Reshape into water molecules (each with 3 atoms: O, H1, H2)
         water_box = water_points.reshape(-1, 3, 3)
 
-        # For cubic box, return all waters within boundary (no SDF needed)
-        if self.box_type == "cube":
-            # Filter waters within cubic boundary
-            half = self.box_dim / 2
-            selected_waters = []
-            for water in water_box:
-                oxygen = water[0]
-                if all(abs(oxygen) <= half):
-                    selected_waters.append(water)
-            return np.asarray(selected_waters).reshape(-1, 3, 3) + self.box_center
-
-        # For other types, use SDF to filter waters
-        selected_waters = []
-        for water in water_box:
-            oxygen = water[0]
-
-            if self.box_type == "octa":
-                sdf_value = sdf_truncated_octahedron(oxygen, self.box_dim)
-            elif self.box_type == "rhdo":
-                sdf_value = sdf_rhombic_dodecahedron(oxygen, self.box_dim)
-            elif self.box_type in ("ortho", "tetra"):
-                sdf_value = sdf_orthorhombic(oxygen, self.box_dims)
-            elif self.box_type == "hexa":
-                sdf_value = sdf_hexagonal(oxygen, self.box_dims[0], self.box_dims[2])
-            else:
-                # Fallback to cubic
-                sdf_value = sdf_cube(oxygen, self.box_dim)
-
-            # Select waters at least solvcut distance inside the boundary
-            if sdf_value <= -self.solvcut:
-                selected_waters.append(water)
-
-        waters = np.array(selected_waters) if selected_waters else np.empty((0, 3, 3))
+        waters = self._pack_faces(water_box)
         if self.box_type in _TO_CHARMM:
             waters = waters @ _TO_CHARMM[self.box_type]
         return waters + self.box_center
 
-    def get_expelled_water_box_coords(self) -> np.ndarray:
-        """
-        Returns water molecules that are outside the solvcut distance from the solute.
+    def _pack_faces(self, water_box):
+        """Keep the original interior and fill gaps at periodic faces without O-O clashes."""
+        kind = self.box_type
+        a, _, c = self.box_dims
+        if kind in ("ortho", "tetra"):
+            sdf, args = SDF_FUNCTIONS_BATCH["ortho"], (self.box_dims,)
+        elif kind == "hexa":
+            sdf, args = SDF_FUNCTIONS_BATCH[kind], (a, c)
+        else:
+            sdf, args = SDF_FUNCTIONS_BATCH[kind], (a,)
 
-        All crystal types (cube, octa, rhdo, ortho, tetra, hexa) are now filtered
-        by their respective SDF in create_water_box_coords(), so only solvcut
-        filtering is needed here.
-        """
+        cutoff = MIN_OO_DISTANCE
+        distance = sdf(water_box[:, 0], *args)
+        core = water_box[distance < -cutoff]
+        # Prefer the original sites. Try shifted copies only to replace rejected waters.
+        sites = [water_box[(distance >= -cutoff) & (distance <= 0)]]
+        for offset in np.eye(3) * BOXWIDTH / 3:
+            for shift in (offset, -offset):
+                d = sdf(water_box[:, 0] + shift, *args)
+                sites.append(water_box[(d >= -cutoff) & (d <= 0)] + shift)
+        sites = np.concatenate(sites)
+        if not len(sites):
+            return core
+        oxygen = sites[:, 0]
+        keep = KDTree(core[:, 0]).query(oxygen)[0] >= cutoff
+        tree = KDTree(oxygen)
+
+        # Opposite RHDO vertices can meet across translation (1, -2, 1).
+        lattice = np.diag(self.box_dims) @ _LATTICES.get(kind, np.eye(3))
+        images = _image_indices(oxygen, lattice, cutoff) @ lattice
+        shifts = np.vstack((np.zeros(3), images, -images))
+        tile_count = len(self.water_unit_coords.reshape(-1, 3, 3))
+        target = round(self._calculate_solvent_volume() * tile_count / BOXWIDTH**3)
+        chosen = []
+        for i in np.flatnonzero(keep):
+            if len(core) + len(chosen) >= target:
+                break
+            if keep[i]:
+                chosen.append(i)
+                for hits in tree.query_ball_point(oxygen[i] + shifts, cutoff):
+                    keep[hits] = False
+        return np.concatenate((core, sites[chosen]))
+
+    def get_expelled_water_box_coords(self) -> np.ndarray:
+        """Exclude waters near the solute and its periodic copies."""
         if self.box_type not in ("cube", "octa", "rhdo", "ortho", "tetra", "hexa"):
             raise ValueError(f"Unsupported box type: {self.box_type}")
 
@@ -974,17 +989,29 @@ class Solvator:
         if len(water_box) == 0:
             return np.empty((0, 3, 3))
 
-        # Use the oxygen atom (first atom) of each water for KDTree filtering.
-        oxy_coords = np.array([water[0] for water in water_box])
-        kd_tree = KDTree(self.coords)
-        water_kd_tree = KDTree(oxy_coords)
-        r = water_kd_tree.query_ball_tree(kd_tree, self.solvcut)
-        cutoff_select = []
-        for nei_list in r:
-            cutoff_select.append(not bool(len(nei_list)))
-        cutoff_select = np.array(cutoff_select)
-        water_box = water_box[cutoff_select]
-        return water_box
+        # Wrap both sets in fractional coordinates. A protein can cross several cells.
+        lattice = np.diag(self.box_dims) @ _frame(self.box_type)
+        inverse = np.linalg.inv(lattice)
+        oxygen = (water_box[:, 0] @ inverse) % 1
+        clashes = self._periodic_clashes(
+            oxygen, self.coords, lattice, inverse, self.solvcut
+        )
+        return water_box[~clashes]
+
+    @staticmethod
+    def _periodic_clashes(oxygen, coords, lattice, inverse, cutoff):
+        """Check fractional oxygen sites against Cartesian coordinates and their images."""
+        solute = (coords @ inverse) % 1
+        margin = cutoff * np.linalg.norm(inverse, axis=0)
+        ranges = [range(-int(np.ceil(m)), int(np.ceil(m)) + 1) for m in margin]
+        copies = []
+        for shift in product(*ranges):
+            shifted = solute + shift
+            near = np.all((shifted >= -margin) & (shifted <= 1 + margin), axis=1)
+            copies.append(shifted[near])
+        tree = KDTree(np.concatenate(copies) @ lattice)
+        distances, _ = tree.query(oxygen @ lattice, distance_upper_bound=cutoff)
+        return np.isfinite(distances)
 
     def _create_new_water_chain(self, alphabet_index) -> Solvent:
         chain_id = "W" + self.alphabet[alphabet_index]
