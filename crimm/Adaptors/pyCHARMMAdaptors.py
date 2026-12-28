@@ -611,8 +611,8 @@ def load_model(
     load_params : bool, default True
         If True (default), also load topology parameters (RTF/PRM) via load_topology().
     separate_crystal_segids : bool, default False
-        If True, separate crystal segids in the PSF file that is loaded into CHARMM. This
-        will not affect segids that are already assigned to the residues in the model.
+        Deprecated, has no effect: segids are assigned when the topology is
+        generated, and the PSF is written with them as they are.
 
     Notes
     -----

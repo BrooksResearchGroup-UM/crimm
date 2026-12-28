@@ -146,7 +146,7 @@ and the marker is not removed.
 | #55 Version strings | `pyproject.toml` 2026.2, `docs/conf.py` 2026.1a, tag 2026.2.1, no `crimm.__version__`. | Single source (see Phase 4); in the meantime align them. **Done: merged 2026-12-03 (PR #159): aligned at 2026.2.1, `crimm.__version__` added; single sourcing stays in Phase 4.** | S |
 | #56 `crimm/Data/residues.xml` | Tracked, not packaged, not referenced. | Delete, or package and use it. **Done: deleted, merged 2026-12-03 (PR #160).** | S |
 | #57 `pyflakes` findings | Unused imports and variables in `Solvator.py`, `StructureUtils.py`, `PropKaAdaptors.py`, `RDKitConverter.py`, `charmm_struct_prep.py`. | Remove. **Done: 2026-10-12, and in `Solvator.py` 2026-10-14 (`2b019d3`, Stan agreed). PR #108 closes it.** The unused variables left in `LoopBuilder.py` belong to #50. | S |
-| #124 `IO/CRDWriter.py`, `IO/CRDParser.py` | A CRD written before a PSF has blank segment IDs, because `PSFWriter` assigns them to the model in place. CHARMM reads such a file, but `CRDParser` splits on whitespace and fails. Found by PR #123. No xfail test yet. | Parse the fixed columns; give the CRD writer the PSF's segment ID policy without changing the model. Then drop the PSF call in `tests/test_golden.py::normalized_crd`. | S |
+| #124 `IO/CRDWriter.py`, `IO/CRDParser.py` | **Fixed (#124).** A CRD written before a PSF had blank segment IDs, because `PSFWriter` assigned them to the model in place, and `CRDParser` split lines on whitespace. Segids now come from topology generation only; both writers raise on a blank one, and `CRDParser` reads fixed columns. | `test_psf_crd.py::test_crd_parser_reads_blank_segids` | S |
 | #59 `Adaptors/RDKitConverter.py` (`RDKitHetConverter`, `heterogen_to_rdkit`) | Raises `TypeError` for a plain `Residue`, and `heterogen_to_rdkit` reads `pdbx_description`, which a residue read from a CRD file lacks. **Done 2026-10-30, PR #121**; a downstream project needs it (see the handoff). Issue #59. | Add a test with a plain `Residue` read from a CRD file; review the removed `TypeError`; then merge. | S |
 
 ### 1.5 Make rdkit and nglview optional at import time (#58)
@@ -350,7 +350,7 @@ system is reported before it leaves crimm, not discovered by the program that re
 
 Problems already found that such a check or object would have caught or prevented `[inferred]`:
 
-- #124: a CRD written before a PSF has blank segment IDs, because segment IDs are assigned as a
+- #124 (fixed): a CRD written before a PSF had blank segment IDs, because segment IDs were assigned as a
   side effect of writing the PSF.
 - #46 (fixed): a ligand without topology was written to the CRD but left out of the PSF.
 - #47 and G5 in the handoff: atoms without a `topo_definition`, after which a chain's
