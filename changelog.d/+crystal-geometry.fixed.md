@@ -1,0 +1,1 @@
+Correct the OCTA and HEXA water boundaries and align OCTA, RHDO and HEXA coordinates with CHARMM. Remove any manual rotation into the CHARMM cell frame. With `orient_coords=False`, keep input coordinates fixed and center the water box on the solute bounds.

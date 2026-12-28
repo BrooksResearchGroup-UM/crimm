@@ -1,10 +1,20 @@
 """Solvation and ion placement on small systems."""
 
+from itertools import product
+
 import numpy as np
 import pytest
+from scipy.linalg import sqrtm
 from scipy.spatial import cKDTree
 
-from crimm.Modeller.Solvator import Solvator
+from crimm.Modeller.CrystalSDF import (
+    sdf_hexagonal,
+    sdf_hexagonal_batch,
+    sdf_truncated_octahedron,
+    sdf_truncated_octahedron_batch,
+)
+from crimm.Modeller.Solvator import CRYSTAL_TYPES, Solvator
+from crimm.StructEntities.Model import Model
 
 CUTOFF = 6.0
 SOLVCUT = 2.10
@@ -123,12 +133,63 @@ def test_existing_waters_removed_by_default(prepared_model):
 
 def test_no_orientation_keeps_coordinates(prepared_model):
     model = prepared_model("1crn")
-    before = np.array([a.coord for a in model.protein[0].get_atoms()], dtype=float)
-    Solvator(model).solvate(cutoff=CUTOFF, orient_coords=False)
-    after = np.array([a.coord for a in model.protein[0].get_atoms()], dtype=float)
-    shift = after - before
-    # at most a rigid translation to the box centre, no rotation
-    assert shift == pytest.approx(np.tile(shift[0], (len(shift), 1)), abs=1e-3)
+    atoms = list(model.protein[0].get_atoms())
+    before = np.array([atom.coord for atom in atoms])
+    solvator = Solvator(model)
+    solvator.solvate(box_type="octa", cutoff=CUTOFF, orient_coords=False)
+    np.testing.assert_array_equal([atom.coord for atom in atoms], before)
+    center = (before.min(0) + before.max(0)) / 2
+    np.testing.assert_allclose(solvator.box_center, center)
+    np.testing.assert_allclose(
+        solvator.water_box_coords[:, 0].mean(0), center, atol=1.0
+    )
+
+
+def test_fixed_orientation_rhdo_padding(organized_model, monkeypatch):
+    model = organized_model("1crn")
+    atoms = model.get_atoms()
+    tip = np.array([40.0, 100.0, 40.0])
+    next(atoms).coord = tip
+    next(atoms).coord = -tip
+    solvator = Solvator(model)
+    monkeypatch.setattr(solvator, "_solvate_model", lambda: None)
+    solvator.solvate(box_type="rhdo", orient_coords=False, cutoff=9)
+    normal = sqrtm([[1, 0.5, 0], [0.5, 1, 0.5], [0, 0.5, 1]])[1]
+    assert solvator.box_dim / 2 - tip @ normal == pytest.approx(9)
+
+
+@pytest.mark.parametrize(
+    "kind,projection",
+    [
+        ("octa", 27 / np.sqrt(3)),
+        ("rhdo", 19 / np.sqrt(2)),
+        ("hexa", 5 + 4.5 * np.sqrt(3)),
+    ],
+)
+def test_oriented_face_padding(organized_model, kind, projection):
+    # The rotated cuboid has distinct PCA axes and corners near the slanted faces.
+    model = organized_model("1crn")
+    corners = np.array(list(product((-10, 10), (-9, 9), (-8, 8))))
+    for i, atom in enumerate(model.get_atoms()):
+        atom.coord = corners[i] if i < 8 else np.zeros(3)
+    model.transform(np.array([[0.8, -0.6, 0], [0.6, 0.8, 0], [0, 0, 1]]), np.zeros(3))
+    solvator = Solvator(model)
+    estimate = solvator.suggest_optimal_crystal(cutoff=2, candidates=["cube", kind])
+    solvator.solvate(box_type=kind, cutoff=2)
+    assert solvator.box_dims[0] / 2 - projection == pytest.approx(2)
+    assert estimate["volumes"][kind] == pytest.approx(
+        solvator._calculate_solvent_volume()
+    )
+
+
+def test_all_models_use_same_orientation(load_structure):
+    structure = load_structure("1crn")
+    first = structure.models[0]
+    second = first.copy()
+    second.id = 2
+    structure.add(second)
+    Solvator(structure).solvate(box_type="rhdo", cutoff=CUTOFF)
+    np.testing.assert_allclose(heavy_coords([first["A"]]), heavy_coords([second["A"]]))
 
 
 def system_charge(model):
@@ -207,3 +268,45 @@ def test_added_water_and_ions_keep_solvator_segids(solvated_cube):
     assert segids["WA"] == {"WA1"}
     assert segids["IA"] == {"IA1"}
     assert segids["A"] == {"PA1"}
+
+
+def test_octahedral_face_distances():
+    # Each hexagonal face bisects a body-diagonal translation of length a.
+    a = 100.0
+    normal = np.array([1, -1, 1]) / np.sqrt(3)
+    points = np.array([49 * normal, 50 * normal, 54 * normal, [a / np.sqrt(3), 0, 0]])
+    expected = [-1, 0, 4, 0]
+    scalar = [sdf_truncated_octahedron(point, a) for point in points]
+    batch = sdf_truncated_octahedron_batch(points, a)
+    np.testing.assert_allclose(scalar, expected, atol=1e-12)
+    np.testing.assert_allclose(batch, expected, atol=1e-12)
+
+
+def test_hexagonal_faces():
+    points = np.array([[50, 0, 0], [0, 100 / np.sqrt(3), 0], [0, 0, 41], [51, 0, 0]])
+    expected = [0, 0, 1, 1]
+    np.testing.assert_allclose(
+        [sdf_hexagonal(p, 100, 80) for p in points], expected, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        sdf_hexagonal_batch(points, 100, 80), expected, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("kind", ["hexa", "octa", "rhdo"])
+def test_water_inside_charmm_cell(kind):
+    # A water box needs no protein or topology.
+    solvator = Solvator(Model(1))
+    solvator.box_type = kind
+    solvator.solvcut = SOLVCUT
+    solvator.box_dim = 30.0
+    solvator.box_dims = (solvator.box_dim,) * 3
+    oxygen = solvator.create_water_box_coords()[:, 0]
+
+    # Reconstruct CHARMM's symmetric lattice from the cell angles.
+    x, y, z = np.cos(np.deg2rad(CRYSTAL_TYPES[kind].angles))
+    lattice = solvator.box_dim * sqrtm([[1, z, y], [z, 1, x], [y, x, 1]])
+    for image in product((-1, 0, 1), repeat=3):
+        if image > (0, 0, 0):
+            shift = image @ lattice
+            assert np.max(np.abs(oxygen @ shift)) <= shift @ shift / 2 + 1e-6
