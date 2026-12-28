@@ -118,6 +118,8 @@ class MMCIFParser:
         self.strict_parser = strict_parser
         self.cifdict = None
         self.model_template = None
+        self._auth_chain_ids = {}  # label_asym_id: auth_asym_id
+        self._missing_res_by_auth_chain = {}
         self.structure_id = None
         self.assembly_dict = None
         self.symmetry_ops = None
@@ -222,6 +224,9 @@ class MMCIFParser:
                 reported_res_dict[res.entity_id] = []
             reported_res_dict[res.entity_id].append((res.num, res.mon_id))
 
+        # Each chain of an entity is a copy of the entity's template; its own
+        # author chain id and missing residues are set when it is built (#224).
+        self._missing_res_by_auth_chain = missing_res_dict
         polymer_dict = dict()
         for auth_chain_id, entity_info in entity_poly_dict.items():
             entity_id = entity_info.entity_id
@@ -353,6 +358,7 @@ class MMCIFParser:
         """
         atom_site = self.cifdict.create_namedtuples("atom_site")
         model_dict = dict()
+        self._auth_chain_ids = {}  # label_asym_id: auth_asym_id
 
         for atom_entry in atom_site:
             if not self.include_hydrogens and atom_entry.type_symbol == "H":
@@ -368,6 +374,9 @@ class MMCIFParser:
                 entity_dict[entity_id] = dict()
             chain_dict = entity_dict[entity_id]
             chain_id = atom_entry.label_asym_id
+            auth_chain_id = getattr(atom_entry, "auth_asym_id", None)
+            if auth_chain_id is not None:
+                self._auth_chain_ids.setdefault(chain_id, str(auth_chain_id))
             if chain_id not in chain_dict:
                 last_auth_seq = None
                 het_chain_resseq = 0
@@ -548,6 +557,8 @@ class MMCIFParser:
                         self.skipped_chain_id.append(chain_id)
                         continue
                     chain = self.model_template[entity_id].copy()
+                    if isinstance(chain, PolymerChain):
+                        self._set_author_chain(chain, chain_id)
                     if isinstance(chain, Solvent):
                         if not self.include_solvent:
                             self.skipped_chain_id.append(chain_id)
@@ -589,6 +600,17 @@ class MMCIFParser:
         sb.structure.set_pdb_id(structure_id)
         self.add_cell_and_symmetry_info()
         self.add_connect_record()
+
+    def _set_author_chain(self, chain, label_chain_id):
+        """Give a chain copied from its entity's template its own author chain
+        id and reported missing residues (#224)."""
+        auth_chain_id = self._auth_chain_ids.get(label_chain_id)
+        if auth_chain_id is None:
+            return
+        chain.author_chain_id = auth_chain_id
+        chain.reported_missing_res = list(
+            self._missing_res_by_auth_chain.get(auth_chain_id) or []
+        )
 
     def add_cell_and_symmetry_info(self):
         cell = self.cifdict.create_namedtuples("cell", single_value=True)
