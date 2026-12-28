@@ -484,8 +484,8 @@ class Solvator:
             Exclude new water oxygens within this distance of any solute
             atom, retained ion or periodic copy (default: 2.10 Å).
             Retained water oxygens have a minimum exclusion of 2.4 Å.
-            A retained ion or water oxygen within solvcut of a periodic
-            solute image raises ValueError.
+            A clash between a retained site and a periodic image of the
+            solute or another retained site raises ValueError.
         remove_existing_water : bool, optional
             If True, remove existing water molecules from the entity (default: True)
         remove_existing_ions : bool, optional
@@ -1001,13 +1001,18 @@ class Solvator:
             # Keep native contacts such as bound ions. Only check other cells.
             sites = np.asarray(ions + retained)
             coords = np.vstack((self.coords, sites))
-            shifts = _image_indices(coords, lattice, self.solvcut) @ lattice
-            tree = KDTree(self.coords)
+            gap = max(MIN_OO_DISTANCE, self.solvcut)
+            shifts = _image_indices(coords, lattice, gap) @ lattice
+            tree = KDTree(coords)
+            water = KDTree(retained) if retained else None
             for shift in np.vstack((shifts, -shifts)):
-                if tree.query(sites + shift)[0].min() < self.solvcut:
+                if tree.query(sites + shift)[0].min() < self.solvcut or (
+                    water is not None
+                    and water.query(water.data + shift)[0].min() < MIN_OO_DISTANCE
+                ):
                     raise ValueError(
                         "A retained ion or water oxygen is too close to a "
-                        "periodic solute image. Increase cutoff or box_dims."
+                        "periodic image. Increase cutoff or box_dims."
                     )
 
         water_box = self.create_water_box_coords()

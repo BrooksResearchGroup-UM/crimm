@@ -356,16 +356,21 @@ def test_periodic_exclusion(organized_model, monkeypatch):
 
 
 @pytest.mark.parametrize("chain", ["ion", "solvent"])
-def test_retained_site_near_solute_image(organized_model, monkeypatch, chain):
+@pytest.mark.parametrize("partner", ["protein", "solvent"])
+def test_retained_site_near_image(organized_model, monkeypatch, chain, partner):
     model = organized_model("3ptb")
-    atom = next(model.protein[0].get_atoms())
     site = next(getattr(model, chain)[0].get_atoms())
-    site.coord = atom.coord + [200.0, 0.0, 0.0]  # Two cells away.
+    atom = next(a for a in getattr(model, partner)[0].get_atoms() if a is not site)
+    if partner == "solvent":
+        atom.coord = np.array([0.0, 0.0, -40.0])
+    # Two cells away. Only water pairs have a 2.4 Å minimum.
+    gap = 2.3 if chain == partner == "solvent" else 0.0
+    site.coord = atom.coord + [200.0 + gap, 0.0, 0.0]
     solvator = Solvator(model)
     monkeypatch.setattr(
         solvator, "create_water_box_coords", lambda: np.empty((0, 3, 3))
     )
-    with pytest.raises(ValueError, match="periodic solute image"):
+    with pytest.raises(ValueError, match="periodic .*image"):
         solvator.solvate(
             box_type="cube",
             box_dims=(100.0,) * 3,
