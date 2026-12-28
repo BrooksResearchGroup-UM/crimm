@@ -158,6 +158,26 @@ def test_fixed_orientation_rhdo_padding(organized_model, monkeypatch):
     assert solvator.box_dim / 2 - tip @ normal == pytest.approx(9)
 
 
+@pytest.mark.parametrize(
+    "kind,projection",
+    [
+        ("octa", 27 / np.sqrt(3)),
+        ("rhdo", 19 / np.sqrt(2)),
+        ("hexa", 5 + 4.5 * np.sqrt(3)),
+    ],
+)
+def test_oriented_face_padding(organized_model, kind, projection):
+    # The rotated cuboid has distinct PCA axes and corners near the slanted faces.
+    model = organized_model("1crn")
+    corners = np.array(list(product((-10, 10), (-9, 9), (-8, 8))))
+    for i, atom in enumerate(model.get_atoms()):
+        atom.coord = corners[i] if i < 8 else np.zeros(3)
+    model.transform(np.array([[0.8, -0.6, 0], [0.6, 0.8, 0], [0, 0, 1]]), np.zeros(3))
+    solvator = Solvator(model)
+    solvator.solvate(box_type=kind, cutoff=2)
+    assert solvator.box_dims[0] / 2 - projection == pytest.approx(2)
+
+
 def test_all_models_use_same_orientation(load_structure):
     structure = load_structure("1crn")
     first = structure.models[0]

@@ -578,10 +578,12 @@ class Solvator:
         )
 
         def extents_in_cell(coords):
-            if orient_coords or box_type not in _TO_CHARMM:
+            if box_type not in _TO_CHARMM:
                 return np.ptp(coords, axis=0)
-            # Project fixed coordinates onto the face normals in the SDF frame.
-            points = (coords - self.box_center) @ _TO_CHARMM[box_type].T
+            # PCA coordinates are already in the SDF frame until the final rotation.
+            points = coords
+            if not orient_coords:
+                points = (coords - self.box_center) @ _TO_CHARMM[box_type].T
             sdf = SDF_FUNCTIONS_BATCH[box_type]
             if box_type == "hexa":
                 width = 2 * sdf(points, 0, np.inf).max()
