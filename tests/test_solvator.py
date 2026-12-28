@@ -13,11 +13,18 @@ from crimm.Modeller.CrystalSDF import (
     sdf_truncated_octahedron,
     sdf_truncated_octahedron_batch,
 )
-from crimm.Modeller.Solvator import CRYSTAL_TYPES, Solvator, _fit_cell
+from crimm.Modeller.Solvator import (
+    _TO_CHARMM,
+    CRYSTAL_TYPES,
+    Solvator,
+    _fit_cell,
+    _rotations,
+)
 from crimm.StructEntities.Model import Model
 
 CUTOFF = 6.0
 SOLVCUT = 2.10
+SHAPES = ("cube", "ortho", "tetra", "hexa", "octa", "rhdo")
 BULK_WATER_DENSITY = 0.0334  # molecules per cubic angstrom at 298 K
 
 
@@ -122,14 +129,32 @@ def test_solute_is_centred_and_rigid(prepared_model):
     assert np.abs(after.mean(axis=0)).max() < 3.0
 
 
-def test_solvation_preserves_chirality(prepared_model):
+@pytest.mark.parametrize("kind", SHAPES)
+@pytest.mark.parametrize(
+    "orientation",
+    [
+        pytest.param({}, id="auto"),
+        pytest.param({"orient_method": "default"}, id="default"),
+        pytest.param({"orient_method": "octa"}, id="octa"),
+        pytest.param({"orient_coords": False}, id="fixed"),
+    ],
+)
+def test_solvation_preserves_chirality(prepared_model, kind, orientation):
     model = prepared_model("1ubq")
     protein = model.protein[0]
     before = chirality_signs(protein)
-    Solvator(model).solvate(cutoff=CUTOFF, box_type="cube")
+    Solvator(model).solvate(cutoff=CUTOFF, box_type=kind, **orientation)
     after = chirality_signs(protein)
     assert len(before) > 60
-    assert (after == before).all()
+    np.testing.assert_array_equal(after, before)
+    assert (after > 0).all()
+
+
+def test_cell_rotations_preserve_handedness():
+    matrices = list(_TO_CHARMM.values())
+    for kind in SHAPES:
+        matrices.extend(_rotations(kind, True))
+    np.testing.assert_allclose(np.linalg.det(matrices), 1.0, rtol=0, atol=1e-12)
 
 
 def test_existing_waters_removed_by_default(prepared_model):
@@ -301,7 +326,7 @@ def test_water_excludes_periodic_solute(monkeypatch):
     np.testing.assert_array_equal(solvator.get_expelled_water_box_coords(), waters[1:])
 
 
-@pytest.mark.parametrize("kind", ["cube", "ortho", "tetra", "hexa", "octa", "rhdo"])
+@pytest.mark.parametrize("kind", SHAPES)
 def test_periodic_water_box(kind):
     # A water box needs no protein or topology.
     solvator = Solvator(Model(1))
