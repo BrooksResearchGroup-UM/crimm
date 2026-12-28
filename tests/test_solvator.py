@@ -355,6 +355,25 @@ def test_periodic_exclusion(organized_model, monkeypatch):
     np.testing.assert_array_equal(solvator.get_expelled_water_box_coords(), waters[3:])
 
 
+@pytest.mark.parametrize("chain", ["ion", "solvent"])
+def test_retained_site_near_solute_image(organized_model, monkeypatch, chain):
+    model = organized_model("3ptb")
+    atom = next(model.protein[0].get_atoms())
+    site = next(getattr(model, chain)[0].get_atoms())
+    site.coord = atom.coord + [200.0, 0.0, 0.0]  # Two cells away.
+    solvator = Solvator(model)
+    monkeypatch.setattr(
+        solvator, "create_water_box_coords", lambda: np.empty((0, 3, 3))
+    )
+    with pytest.raises(ValueError, match="periodic solute image"):
+        solvator.solvate(
+            box_type="cube",
+            box_dims=(100.0,) * 3,
+            orient_coords=False,
+            remove_existing_water=False,
+        )
+
+
 def test_crystal_recommendation_is_optional(organized_model):
     model = organized_model("1crn")
     before = heavy_coords(model.protein)

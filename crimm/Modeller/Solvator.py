@@ -484,6 +484,8 @@ class Solvator:
             Exclude new water oxygens within this distance of any solute
             atom, retained ion or periodic copy (default: 2.10 Å).
             Retained water oxygens have a minimum exclusion of 2.4 Å.
+            A retained ion or water oxygen within solvcut of a periodic
+            solute image raises ValueError.
         remove_existing_water : bool, optional
             If True, remove existing water molecules from the entity (default: True)
         remove_existing_ions : bool, optional
@@ -596,7 +598,8 @@ class Solvator:
                 translation = -center @ rotation
             else:
                 translation = np.zeros(3)
-            self.model.transform(rotation, translation)
+            target = self.model.parent if self.model.parent is not None else self.model
+            target.transform(rotation, translation)
             self.coords = self._extract_coords(self.model, non_solvent_only=True)
             self.box_center = np.zeros(3)
         else:
@@ -982,16 +985,6 @@ class Solvator:
         if self.box_type not in ("cube", "octa", "rhdo", "ortho", "tetra", "hexa"):
             raise ValueError(f"Unsupported box type: {self.box_type}")
 
-        # create_water_box_coords() returns shape (N_waters, 3, 3) for all types
-        water_box = self.create_water_box_coords()
-
-        if len(water_box) == 0:
-            return np.empty((0, 3, 3))
-
-        # Wrap both sets in fractional coordinates. A protein can cross several cells.
-        lattice = np.diag(self.box_dims) @ _frame(self.box_type)
-        inverse = np.linalg.inv(lattice)
-        oxygen = (water_box[:, 0] @ inverse) % 1
         ions, retained = [], []
         for chain in self.model:
             if chain.chain_type == "Ion":
@@ -1003,6 +996,26 @@ class Solvator:
                     if atom.element == "O"
                 )
 
+        lattice = np.diag(self.box_dims) @ _frame(self.box_type)
+        if ions or retained:
+            # Keep native contacts such as bound ions. Only check other cells.
+            sites = np.asarray(ions + retained)
+            coords = np.vstack((self.coords, sites))
+            shifts = _image_indices(coords, lattice, self.solvcut) @ lattice
+            tree = KDTree(self.coords)
+            for shift in np.vstack((shifts, -shifts)):
+                if tree.query(sites + shift)[0].min() < self.solvcut:
+                    raise ValueError(
+                        "A retained ion or water oxygen is too close to a "
+                        "periodic solute image. Increase cutoff or box_dims."
+                    )
+
+        water_box = self.create_water_box_coords()
+        if not len(water_box):
+            return water_box
+
+        inverse = np.linalg.inv(lattice)
+        oxygen = (water_box[:, 0] @ inverse) % 1
         solute = np.vstack((self.coords, ions)) if ions else self.coords
         clashes = self._periodic_clashes(oxygen, solute, lattice, inverse, self.solvcut)
         if retained:
