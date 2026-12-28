@@ -12,6 +12,7 @@ Format specification (from CHARMM source io/coorio.F90):
 
 from typing import List, Union
 
+from crimm.IO._segids import require_segids
 from crimm.IO._untyped_chains import check_untyped_chains
 from crimm.StructEntities.Atom import Atom
 from crimm.StructEntities.Chain import Chain
@@ -428,6 +429,7 @@ def get_crd_str(
             or atom.parent.parent is None
             or id(atom.parent.parent) not in dropped_ids
         ]
+    require_segids(atoms, "CRD")
     natom = len(atoms)
 
     if natom == 0:

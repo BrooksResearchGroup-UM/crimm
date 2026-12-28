@@ -2,6 +2,7 @@
 
 import warnings
 
+import numpy as np
 import pytest
 
 from crimm.IO import (
@@ -510,7 +511,6 @@ def test_crd_dna_is_organized_as_dna(shared_prepared, tmp_path):
     crd_path = str(tmp_path / "d.crd")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        get_psf_str(model)  # assigns the segids the CRD needs
         write_crd(model, crd_path)
         structure = CRDParser(include_solvent=True, QUIET=True).get_structure(crd_path)
         loaded = OrganizedModel(structure.models[0], fetch_web_data=False)
@@ -635,3 +635,93 @@ def test_dna_psf_groups_have_integral_charge(written):
     for start, end in zip(starts, starts[1:]):
         charge = sum(atom.charge for atom in psf.atoms[start:end])
         assert charge == pytest.approx(round(charge), abs=1e-4)
+
+
+# --- #124: segids come from topology generation; writers never assign them ---
+
+
+def _blank_segid_columns(text, extended):
+    """The CRD text with every segid field blanked."""
+    start, end = (102, 110) if extended else (51, 55)
+    lines = text.splitlines(keepends=True)
+    out, header_seen = [], False
+    for line in lines:
+        if line.startswith("*") or not header_seen:
+            header_seen = header_seen or not line.startswith("*")
+            out.append(line)
+            continue
+        out.append(line[:start] + " " * (end - start) + line[end:])
+    return "".join(out)
+
+
+@pytest.mark.parametrize("extended", [True, False])
+def test_crd_parser_reads_blank_segids(shared_prepared, tmp_path, extended):
+    """#124: CRDParser reads the fixed columns, so a blank segid is read as
+    blank instead of shifting the fields after it."""
+    full = get_crd_str(shared_prepared("1crn"), extended=extended)
+    parsed = {}
+    for name, text in (("full", full), ("blank", _blank_segid_columns(full, extended))):
+        path = tmp_path / f"{name}.crd"
+        path.write_text(text)
+        parsed[name] = list(CRDParser(QUIET=True).get_structure(str(path)).get_atoms())
+    assert {atom.parent.segid.strip() for atom in parsed["blank"]} == {""}
+    assert [(a.parent.id[1], a.get_id()) for a in parsed["blank"]] == [
+        (a.parent.id[1], a.get_id()) for a in parsed["full"]
+    ]
+    blank_coords = np.array([a.coord for a in parsed["blank"]])
+    full_coords = np.array([a.coord for a in parsed["full"]])
+    assert blank_coords == pytest.approx(full_coords)
+
+
+def test_crd_parser_reads_both_formats_alike(shared_prepared, tmp_path):
+    model = shared_prepared("1crn")
+    parsed = {}
+    for extended in (True, False):
+        path = tmp_path / f"{extended}.crd"
+        path.write_text(get_crd_str(model, extended=extended))
+        parsed[extended] = [
+            (a.parent.segid, a.parent.id[1], a.get_id())
+            for a in CRDParser(QUIET=True).get_structure(str(path)).get_atoms()
+        ]
+    assert parsed[True] == parsed[False]
+    assert {segid for segid, _, _ in parsed[True]} == {"PA1"}
+
+
+def test_crd_written_before_the_psf_matches_it(prepared_model, tmp_path):
+    """#124: a fresh model's CRD, written before any PSF, carries the segids."""
+    model = prepared_model("1ubq")
+    crd_path = tmp_path / "first.crd"
+    write_crd(model, str(crd_path))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        write_psf(model, str(tmp_path / "second.psf"))
+    crd_segids = [a.parent.segid for a in crd_atoms(str(crd_path))]
+    psf_segids = [a.segid for a in read_psf(str(tmp_path / "second.psf")).atoms]
+    assert crd_segids == psf_segids
+
+
+@pytest.mark.parametrize("writer", [get_psf_str, get_crd_str])
+def test_writers_refuse_blank_segids_and_leave_the_model_alone(prepared_model, writer):
+    """#124: get_psf_str used to assign PROA/SOLV/... to the model in place."""
+    model = prepared_model("1ubq")
+    for residue in model.protein[0]:
+        residue.segid = " "
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match="no segid .*chains A"):
+            writer(model)
+    assert {residue.segid for residue in model.protein[0]} == {" "}
+
+
+def test_writing_a_psf_does_not_change_segids(prepared_model):
+    model = prepared_model("1ubq")
+    before = [residue.segid for residue in model.get_residues()]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        get_psf_str(model)
+    assert [residue.segid for residue in model.get_residues()] == before
+
+
+def test_separate_crystal_segids_is_deprecated(shared_prepared):
+    with pytest.warns(DeprecationWarning, match="separate_crystal_segids"):
+        get_psf_str(shared_prepared("1ubq"), separate_crystal_segids=True)

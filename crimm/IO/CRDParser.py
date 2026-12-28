@@ -44,6 +44,34 @@ crd_entry = namedtuple(
     ],
 )
 
+# Column spans of the CHARMM card coordinate format (io.info, "COOR CARD"):
+# standard  I5,I5,1X,A4,1X,A4,3F10.5,1X,A4,1X,A4,F10.5
+# extended  I10,I10,2X,A8,2X,A8,3F20.10,2X,A8,2X,A8,F20.10
+_STD_COLUMNS = {
+    "serial": (0, 5),
+    "resnum": (5, 10),
+    "resname": (11, 15),
+    "atomname": (16, 20),
+    "x": (20, 30),
+    "y": (30, 40),
+    "z": (40, 50),
+    "segid": (51, 55),
+    "resid": (56, 60),
+    "weight": (60, 70),
+}
+_EXT_COLUMNS = {
+    "serial": (0, 10),
+    "resnum": (10, 20),
+    "resname": (22, 30),
+    "atomname": (32, 40),
+    "x": (40, 60),
+    "y": (60, 80),
+    "z": (80, 100),
+    "segid": (102, 110),
+    "resid": (112, 120),
+    "weight": (120, 140),
+}
+
 
 class CRDParser:
     """Parse a CHARMM CARD coordinate file for structure coord information.
@@ -93,29 +121,37 @@ class CRDParser:
         return self._structure_builder.get_structure()
 
     def create_namedtuples(self, filepath):
-        """Create a list of namedtuples from the CRD file."""
+        """Create a list of namedtuples from the CRD file.
+
+        Fields are read from the fixed columns of the CHARMM card format, so a
+        blank field (a segid, say) is read as blank instead of shifting the
+        fields after it.
+        """
         with open(filepath) as f:
             lines = [
-                line.rstrip() for line in f.readlines() if not line.startswith("*")
+                line.rstrip("\n") for line in f.readlines() if not line.startswith("*")
             ]
+        extended = "EXT" in lines[0].split()
+        columns = _EXT_COLUMNS if extended else _STD_COLUMNS
         entries = []
         for line in lines[1:]:
-            entry = line.split()
-            (serial, resnum, resname, atomname, x, y, z, segid, resid, tempFactor) = (
-                entry
-            )
-            coord = np.array([float(x), float(y), float(z)])
-            if resname == "ILE" and atomname == "CD":
+            if not line.strip():
+                continue
+            fields = {
+                name: line[start:end].strip() for name, (start, end) in columns.items()
+            }
+            atomname = fields["atomname"]
+            if fields["resname"] == "ILE" and atomname == "CD":
                 atomname = "CD1"
             cur_entry = crd_entry(
-                int(serial),
-                int(resnum),
-                resname,
+                int(fields["serial"]),
+                int(fields["resnum"]),
+                fields["resname"],
                 atomname,
-                coord,
-                segid,
-                int(resid),
-                float(tempFactor),
+                np.array([float(fields["x"]), float(fields["y"]), float(fields["z"])]),
+                fields["segid"],
+                int(fields["resid"]),
+                float(fields["weight"] or 0.0),
             )
             entries.append(cur_entry)
         return entries
