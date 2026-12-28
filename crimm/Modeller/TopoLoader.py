@@ -689,25 +689,19 @@ class DisulfideTopology:
         return bond, angle1, angle2
 
     def _generate_disulide_dihedrals(self, SG1, SG2):
-        """Generate dihedrals for the disulfide bond"""
-        res1 = SG1.parent
-        res2 = SG2.parent
-        dihedral1 = Dihedral(res1["CA"], res1["CB"], SG1, SG2)
-        dihedral2 = Dihedral(res2["CA"], res2["CB"], SG2, SG1)
-        dihedral3 = Dihedral(res1["N"], res1["CA"], res1["CB"], SG1)
-        dihedral4 = Dihedral(res2["N"], res2["CA"], res2["CB"], SG2)
-        dihedral5 = Dihedral(res1["C"], res1["CA"], res1["CB"], SG1)
-        dihedral6 = Dihedral(res2["C"], res2["CA"], res2["CB"], SG2)
-        dihedral7 = Dihedral(res1["CB"], SG1, SG2, res2["CB"])
-        return [
-            dihedral1,
-            dihedral2,
-            dihedral3,
-            dihedral4,
-            dihedral5,
-            dihedral6,
-            dihedral7,
-        ]
+        """Generate the dihedrals across the disulfide bond, as CHARMM's
+        AUTOgenerate DIHEdrals does after the DISU patch: X-CB-SG-SG' for every
+        atom X bonded to each CB (CA, HB1, HB2), and CB-SG-SG'-CB'. The N- and
+        C-CA-CB-SG dihedrals lie within one cysteine and are already in the
+        chain's topology (#112)."""
+        dihedrals = []
+        for SG, other_SG in ((SG1, SG2), (SG2, SG1)):
+            res = SG.parent
+            for name in ("CA", "HB1", "HB2"):
+                if name in res:
+                    dihedrals.append(Dihedral(res[name], res["CB"], SG, other_SG))
+        dihedrals.append(Dihedral(SG1.parent["CB"], SG1, SG2, SG2.parent["CB"]))
+        return dihedrals
 
     def _remove_CYS_HG1(self, res):
         """Remove HG1 and associated records from the residue"""
