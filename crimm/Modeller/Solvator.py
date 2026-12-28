@@ -11,6 +11,7 @@ from random import choices
 from typing import Optional, Tuple
 
 import numpy as np
+from scipy.linalg import polar
 from scipy.spatial import KDTree
 
 from crimm import Data
@@ -23,6 +24,16 @@ from crimm.StructEntities.Residue import Residue
 
 ## TODO(#66): Gather all constants in one place under Data/constants.py
 WATER_COORD_PATH = os.path.join(os.path.dirname(Data.__file__), "water_coords.npy")
+# Unit lattice vectors in the coordinate frames used by CrystalSDF.
+_LATTICES = {
+    "octa": np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1]]) / math.sqrt(3),
+    "rhdo": np.array([[1, 1, 0], [1, 0, 1], [1, -1, 0]]) / math.sqrt(2),
+    "hexa": np.array([[1, 0, 0], [-0.5, math.sqrt(3) / 2, 0], [0, 0, 1]]),
+}
+# CHARMM uses the symmetric factor H in the polar decomposition L = H @ R.
+_TO_CHARMM = {
+    key: polar(lattice, side="left")[0].T for key, lattice in _LATTICES.items()
+}
 BOXWIDTH = 18.662  # water unit cube width
 
 # Physical constants for ion calculations
@@ -245,6 +256,7 @@ class Solvator:
         self.cutoff = None
         self.solvcut = None
         self.coords = None
+        self.box_center = np.zeros(3)
         self.box_dim = None
         self.box_dims = None  # For orthorhombic: (a, b, c)
         self.water_box_coords = None
@@ -424,13 +436,12 @@ class Solvator:
     ) -> list:
         """Solvate the entity with a water box.
 
-        The solvated entity will be centered in a water box with dimensions
-        based on the chosen crystal type. Coordinates will be oriented using
-        CoordManipulator before solvation. The solvcut distance is used to
-        remove water molecules that are too close to the solute.
+        By default, orient the solute before building the water box.
+        With orient_coords=False, move the water box to the solute instead.
 
         The model is modified in place - water chains are added directly to the
         model. The returned list contains the added water chains.
+        All shapes use CHARMM's crystal axes.
 
         Parameters
         ----------
@@ -444,7 +455,10 @@ class Solvator:
         remove_existing_ions : bool, optional
             If True, remove existing ions from the entity (default: False)
         orient_coords : bool, optional
-            If True, orient coordinates before solvation (default: True)
+            If True, orient coordinates before solvation (default: True).
+            If False, preserve input coordinates and center the water box
+            on the midpoint of the solute bounds. The center in Å is
+            available as box_center.
         box_type : str, optional
             The shape of the water box. Supported types:
             - 'cube': Cubic box (default)
@@ -556,6 +570,11 @@ class Solvator:
                 UserWarning,
             )
         self.coords = self._extract_coords(self.model, non_solvent_only=True)
+        self.box_center = (
+            np.zeros(3)
+            if orient_coords
+            else (self.coords.min(axis=0) + self.coords.max(axis=0)) / 2
+        )
         # Box dimension cannot be smaller than the existing solvent molecule extents
         cur_solvent_dim = self._extract_coords(self.model, non_solvent_only=False)
         min_box_dim = np.ptp(cur_solvent_dim, axis=0)
@@ -606,6 +625,10 @@ class Solvator:
                 f"solvent molecule extents {min_box_dim}Å. Increase cutoff or provide "
                 "larger box_dims for orthorhombic/tetragonal boxes."
             )
+        if orient_coords and self.box_type in _TO_CHARMM:
+            rotation = _TO_CHARMM[self.box_type]
+            self.model.transform(rotation, np.zeros(3))
+            self.coords = self.coords @ rotation
         return self._solvate_model()
 
     def _extract_coords(self, entity, non_solvent_only: bool = False) -> np.ndarray:
@@ -914,9 +937,9 @@ class Solvator:
         elif self.box_type in ("ortho", "tetra"):
             grid_dims = self.box_dims
         elif self.box_type == "hexa":
-            # Hexagon fits in 2a x 2a square (approximately)
+            # Flat sides along x, vertices along y.
             a, _, c = self.box_dims
-            grid_dims = (a * 1.2, a * 1.2, c)
+            grid_dims = (a, 2 * a / math.sqrt(3), c)
         else:
             grid_dims = self.box_dims
 
@@ -951,7 +974,7 @@ class Solvator:
                 oxygen = water[0]
                 if all(abs(oxygen) <= half):
                     selected_waters.append(water)
-            return np.array(selected_waters) if selected_waters else np.empty((0, 3, 3))
+            return np.asarray(selected_waters).reshape(-1, 3, 3) + self.box_center
 
         # For other types, use SDF to filter waters
         selected_waters = []
@@ -974,7 +997,10 @@ class Solvator:
             if sdf_value <= -self.solvcut:
                 selected_waters.append(water)
 
-        return np.array(selected_waters) if selected_waters else np.empty((0, 3, 3))
+        waters = np.array(selected_waters) if selected_waters else np.empty((0, 3, 3))
+        if self.box_type in _TO_CHARMM:
+            waters = waters @ _TO_CHARMM[self.box_type]
+        return waters + self.box_center
 
     def get_expelled_water_box_coords(self) -> np.ndarray:
         """
@@ -1057,6 +1083,7 @@ class Solvator:
         # Store box_dims for orthorhombic and related types
         if hasattr(self, "box_dims") and self.box_dims is not None:
             self.model._solvation_info["box_dims"] = self.box_dims
+            self.model._solvation_info["box_center"] = tuple(self.box_center)
         # Store crystal type info for output writers
         if self.box_type in CRYSTAL_TYPES:
             crystal_info = CRYSTAL_TYPES[self.box_type]

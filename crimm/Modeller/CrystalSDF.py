@@ -73,14 +73,8 @@ def sdf_truncated_octahedron(point: np.ndarray, box_dim: float) -> float:
     d = box_dim / SQRT3
     dist_square = max(abs(x) - d, abs(y) - d, abs(z) - d)
 
-    # Hexagonal face distance (cutting the corners)
-    # These are planes at the 8 corners of a cube
-    dist_hex = max(
-        (abs(x + y + z) - box_dim) / SQRT3,
-        (abs(x + y - z) - box_dim) / SQRT3,
-        (abs(x - y + z) - box_dim) / SQRT3,
-        (abs(x - y - z) - box_dim) / SQRT3,
-    )
+    # The eight hexagonal faces bisect translations of length box_dim.
+    dist_hex = (abs(x) + abs(y) + abs(z)) / SQRT3 - box_dim / 2
 
     return max(dist_square, dist_hex)
 
@@ -173,7 +167,7 @@ def sdf_tetragonal(point: np.ndarray, a: float, c: float) -> float:
 def sdf_hexagonal(point: np.ndarray, a: float, c: float) -> float:
     """SDF for hexagonal prism (a=b, alpha=beta=90°, gamma=120°).
 
-    The cross-section is a regular hexagon with circumradius related to 'a'.
+    The regular hexagonal base has inradius a/2 and circumradius a/sqrt(3).
     Height is 'c'.
 
     Based on CHARMM pbound.F90 qRHBoun (2D rhomboidal for hexagonal base).
@@ -183,7 +177,7 @@ def sdf_hexagonal(point: np.ndarray, a: float, c: float) -> float:
     point : np.ndarray
         3D coordinate (x, y, z)
     a : float
-        The a=b dimension (hexagon circumradius)
+        The a=b lattice translation length
     c : float
         The c dimension (height)
 
@@ -197,11 +191,7 @@ def sdf_hexagonal(point: np.ndarray, a: float, c: float) -> float:
     # Height constraint
     dist_z = abs(z) - c / 2.0
 
-    # Hexagonal cross-section
-    # A regular hexagon can be defined by 3 pairs of parallel lines
-    # The inradius (distance from center to edge) is a * sqrt(3) / 2
-    # We use the circumradius 'a' as the defining parameter
-    inradius = a * SQRT3 / 2.0
+    inradius = a / 2.0
 
     # Three pairs of parallel edges
     dist_hex = max(
@@ -258,14 +248,7 @@ def sdf_truncated_octahedron_batch(points: np.ndarray, box_dim: float) -> np.nda
     d = box_dim / SQRT3
     dist_square = np.maximum.reduce([np.abs(x) - d, np.abs(y) - d, np.abs(z) - d])
 
-    dist_hex = np.maximum.reduce(
-        [
-            (np.abs(x + y + z) - box_dim) / SQRT3,
-            (np.abs(x + y - z) - box_dim) / SQRT3,
-            (np.abs(x - y + z) - box_dim) / SQRT3,
-            (np.abs(x - y - z) - box_dim) / SQRT3,
-        ]
-    )
+    dist_hex = (np.abs(x) + np.abs(y) + np.abs(z)) / SQRT3 - box_dim / 2
 
     return np.maximum(dist_square, dist_hex)
 
@@ -345,7 +328,7 @@ def sdf_hexagonal_batch(points: np.ndarray, a: float, c: float) -> np.ndarray:
 
     dist_z = np.abs(z) - c / 2.0
 
-    inradius = a * SQRT3 / 2.0
+    inradius = a / 2.0
     dist_hex = np.maximum.reduce(
         [
             np.abs(x) - inradius,
