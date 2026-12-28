@@ -111,7 +111,7 @@ def test_solute_is_centred_and_rigid(prepared_model):
     before = np.array([atom.coord for atom in protein.get_atoms()], dtype=float)
     solvator = Solvator(model)
     solvator.solvate()
-    assert model._solvation_info["charmm_name"] == "OCTA"
+    assert model._solvation_info["charmm_name"] == "CUBI"
     np.testing.assert_allclose(solvator.coords.mean(axis=0), 0, atol=1e-4)
     after = np.array([atom.coord for atom in protein.get_atoms()], dtype=float)
     # internal geometry is unchanged

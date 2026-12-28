@@ -177,8 +177,8 @@ Described as they are, not as they should be. See the best-practices guide for t
 ## Things that will surprise you
 
 - `Solvator.solvate()` **modifies the model in place** and reorients its coordinates by
-  default (`orient_coords=True`). The default orientation for cube, octa and rhdo boxes is
-  `CoordManipulator.orient_coords_octa`.
+  default (`orient_coords=True`). The default search starts from the solute's principal
+  axes and compares orientations for the requested box shape.
 - Atoms are shared objects between a model and its parent structure, so moving a model's
   atoms moves the structure's too.
 - `CoordManipulator` had two matrix conventions: `orient_coords` built a column-vector

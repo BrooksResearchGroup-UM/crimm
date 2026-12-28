@@ -322,7 +322,7 @@ class Solvator:
     >>> from crimm.Modeller.Solvator import Solvator
 
     >>> solvator = Solvator(fetch_rcsb("5igv"))
-    >>> waters = solvator.solvate()  # orient the solute and build CHARMM OCTA
+    >>> waters = solvator.solvate()  # orient the solute and build a cube (CUBI)
 
     To compare shapes before adding water, call suggest_optimal_crystal().
     """
@@ -378,7 +378,7 @@ class Solvator:
         """Compare fitted crystal volumes without modifying the model.
 
         Return the smallest sampled box for the default solute orientation
-        search. The recommendation does not change the default OCTA box.
+        search. The recommendation does not change the default cubic box.
 
         Parameters
         ----------
@@ -462,14 +462,19 @@ class Solvator:
         remove_existing_water=True,
         remove_existing_ions=False,
         orient_coords=True,
-        box_type="octa",
+        box_type="cube",
         orient_method=None,
         box_dims=None,
     ) -> list:
         """Solvate the entity with a water box.
 
-        By default, orient the solute and build a truncated octahedron (OCTA).
+        By default, orient the solute and build a cubic box (CHARMM CUBI).
         With orient_coords=False, move the water box to the solute instead.
+
+        The solute and its periodic copies are at least 2 * cutoff apart
+        in the starting orientation. Rotation during dynamics can reduce
+        this distance. Increase cutoff for unrestrained MD of non-spherical
+        solutes.
 
         The model is modified in place - water chains are added directly to the
         model. The returned list contains the added water chains.
@@ -478,7 +483,7 @@ class Solvator:
         Parameters
         ----------
         cutoff : float, optional
-            Half the minimum solute-image distance (default: 9.0 Å).
+            Half the minimum initial solute-image distance (default: 9.0 Å).
             The solute may extend beyond the primary cell.
         solvcut : float, optional
             Exclude new water oxygens within this distance of any solute
@@ -497,8 +502,8 @@ class Solvator:
             available as box_center.
         box_type : str, optional
             The shape of the water box. Supported types:
-            - 'octa': Truncated octahedron (default)
-            - 'cube': Cubic box
+            - 'cube': Cubic box (default)
+            - 'octa': Truncated octahedron
             - 'rhdo': Rhombic dodecahedron
             - 'ortho': Orthorhombic box
             - 'tetra': Tetragonal (a=b, c variable)
