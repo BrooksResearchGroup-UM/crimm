@@ -17,6 +17,7 @@ from scipy.spatial import KDTree
 from crimm import Data
 from crimm.Data.components_dict import CHARMM_PDB_ION_NAMES
 from crimm.Modeller.CoordManipulator import CoordManipulator
+from crimm.Modeller.CrystalSDF import SDF_FUNCTIONS_BATCH
 from crimm.Modeller.TopoLoader import TopologyGenerator
 from crimm.StructEntities.Chain import Ion, Solvent
 from crimm.StructEntities.Model import Model
@@ -575,12 +576,20 @@ class Solvator:
             if orient_coords
             else (self.coords.min(axis=0) + self.coords.max(axis=0)) / 2
         )
-        # Box dimension cannot be smaller than the existing solvent molecule extents
-        cur_solvent_dim = self._extract_coords(self.model, non_solvent_only=False)
-        min_box_dim = np.ptp(cur_solvent_dim, axis=0)
 
-        # Calculate box dimensions based on crystal type
-        extents = np.ptp(self.coords, axis=0)
+        def extents_in_cell(coords):
+            if orient_coords or box_type not in _TO_CHARMM:
+                return np.ptp(coords, axis=0)
+            # Project fixed coordinates onto the face normals in the SDF frame.
+            points = (coords - self.box_center) @ _TO_CHARMM[box_type].T
+            sdf = SDF_FUNCTIONS_BATCH[box_type]
+            if box_type == "hexa":
+                width = 2 * sdf(points, 0, np.inf).max()
+                return np.array([width, width, 2 * np.abs(points[:, 2]).max()])
+            return np.full(3, 2 * sdf(points, 0).max())
+
+        min_box_dim = extents_in_cell(self._extract_coords(self.model))
+        extents = extents_in_cell(self.coords)
 
         if self.box_type in ("cube", "octa", "rhdo"):
             # Isotropic boxes: use max extent
@@ -627,7 +636,8 @@ class Solvator:
             )
         if orient_coords and self.box_type in _TO_CHARMM:
             rotation = _TO_CHARMM[self.box_type]
-            self.model.transform(rotation, np.zeros(3))
+            target = self.model.parent if apply_parent else self.model
+            target.transform(rotation, np.zeros(3))
             self.coords = self.coords @ rotation
         return self._solvate_model()
 

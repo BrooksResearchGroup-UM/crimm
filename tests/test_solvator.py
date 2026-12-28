@@ -145,6 +145,29 @@ def test_no_orientation_keeps_coordinates(prepared_model):
     )
 
 
+def test_fixed_orientation_rhdo_padding(organized_model, monkeypatch):
+    model = organized_model("1crn")
+    atoms = model.get_atoms()
+    tip = np.array([40.0, 100.0, 40.0])
+    next(atoms).coord = tip
+    next(atoms).coord = -tip
+    solvator = Solvator(model)
+    monkeypatch.setattr(solvator, "_solvate_model", lambda: None)
+    solvator.solvate(box_type="rhdo", orient_coords=False, cutoff=9)
+    normal = sqrtm([[1, 0.5, 0], [0.5, 1, 0.5], [0, 0.5, 1]])[1]
+    assert solvator.box_dim / 2 - tip @ normal == pytest.approx(9)
+
+
+def test_all_models_use_same_orientation(load_structure):
+    structure = load_structure("1crn")
+    first = structure.models[0]
+    second = first.copy()
+    second.id = 2
+    structure.add(second)
+    Solvator(structure).solvate(box_type="rhdo", cutoff=CUTOFF)
+    np.testing.assert_allclose(heavy_coords([first["A"]]), heavy_coords([second["A"]]))
+
+
 def system_charge(model):
     return sum(
         atom.topo_definition.charge
