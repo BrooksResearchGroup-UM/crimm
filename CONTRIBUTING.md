@@ -104,10 +104,18 @@ installed on this repository, and people review afterwards, in batches.
   finding without a suggested fix, or one that needs a design decision, is left open for the
   owner with a proposed solution. A thread the owner has answered follows his answer.
 - **The owner merges, people review later.** Once the `all-green` check passes and the owner
-  has decided on the open findings, he (`@Truman-Xu`) merges the pull request and labels it
-  `review-after-merge`. Branch protection still asks for one approval, so he merges with admin
-  rights (`gh pr merge --admin`). Agents never merge. Merge rules that need less of him may
-  come later.
+  has decided on the open findings, he (`@Truman-Xu`) approves the pull request, adds it to the
+  merge queue ("Merge when ready", or `gh pr merge --squash --auto`) and labels it
+  `review-after-merge`. The queue tests the pull requests waiting in it together on top of
+  `master` and merges those that pass; a pull request that fails or conflicts is taken out of
+  the group. Agents never merge.
+- **Merge-queue batches.** Fixes meant to go through the queue together are opened together,
+  each on its own branch from `master`, and must not edit the same lines: a batch has at most
+  one pull request per area (parser, topology, nucleic acids), pull requests that regenerate
+  the same golden file go in different batches, and fix pull requests leave
+  `docs/dev/ROADMAP.md` alone (it gets one `documentation` pull request per batch). Before a
+  batch goes to the owner, the agent merges its branches locally and runs the test layers CI
+  does not run (`-m "pycharmm or cgenff"`) on the result.
 - **Stan's files follow the same rules** (since 2026-11-21; before, they waited for his
   approval). Since 2026-11-25 the project maintains them and `CODEOWNERS` no longer names
   him. Keep changes to them in their own pull request all the same.

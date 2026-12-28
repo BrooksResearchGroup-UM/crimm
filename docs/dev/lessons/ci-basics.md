@@ -94,6 +94,11 @@ only before a release.
 10. **One summary job (`all-green`).** Matrix cells have many names, and the names change when
     the matrix changes. Branch protection needs one stable name, so a last job that `needs`
     all the others is the one marked as required.
+11. **The merge queue (`merge_group`).** With the queue on, GitHub tests the pull requests
+    waiting in it together, on a temporary `gh-readonly-queue/master/...` branch, before merging
+    them. The required check must run there too, which is why `ci.yml` lists `merge_group` among
+    its triggers; a queued group would otherwise wait for a check that never starts. Each group
+    has its own ref, so the `concurrency` group does not cancel one group's run for another's.
 
 ### Reading a failed run
 
