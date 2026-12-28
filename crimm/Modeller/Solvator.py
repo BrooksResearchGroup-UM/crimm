@@ -8,7 +8,7 @@ import os
 import random
 import warnings
 from dataclasses import dataclass
-from itertools import product
+from itertools import combinations_with_replacement, product
 from random import choices
 from typing import Optional, Tuple
 
@@ -192,15 +192,69 @@ H2 = TIP3_def["H2"].create_new_atom()
 
 
 ## TODO(#65): deal with atom serial number > 99999 for larger structures (e.g. 1A8I)
-def _image_indices(coords, lattice, gap):
-    """Half of the nonzero translations that can put atoms within gap (Å)."""
+def _index_grid(limits):
+    """Integer triples from -limits through +limits, in lexicographic order."""
+    return np.indices(2 * limits + 1).reshape(3, -1).T - limits
+
+
+def _image_batches(coords, lattice, gap):
+    """Yield one of each pair of opposite translations that can bridge the gap."""
     inverse = np.linalg.inv(lattice)
-    limits = np.ptp(coords @ inverse, axis=0) + gap * np.linalg.norm(inverse, axis=0)
-    # A pair within gap projects within these bounds onto every reciprocal axis.
-    ranges = [range(-int(n), int(n) + 1) for n in limits]
-    return np.array([i for i in product(*ranges) if i > (0, 0, 0)], dtype=int).reshape(
-        -1, 3
-    )
+    fractional = coords @ inverse
+    margin = gap * np.linalg.norm(inverse, axis=0)
+    limits = (np.ptp(fractional, axis=0) + margin).astype(int)
+    if math.prod(2 * int(n) + 1 for n in limits) <= 65_536:
+        grid = _index_grid(limits)
+        yield grid[len(grid) // 2 + 1 :]  # skip negative triples and the origin
+        return
+
+    # A long, tilted solute can span millions of mostly empty trial cells.
+    # Only differences of occupied cells can contribute. The fractional
+    # remainders differ by less than one, so ceil(margin) covers both ends.
+    cells = np.unique(np.floor(fractional).astype(int), axis=0)
+    # Trial cells need at most 5³ offsets per pair. A 16 by 16 block
+    # therefore covers at most 32,000 shifts before adding their opposites.
+    blocks = np.array_split(cells, math.ceil(len(cells) / 16))
+    offsets = _index_grid(np.ceil(margin).astype(int))
+    for a, b in combinations_with_replacement(blocks, 2):
+        diff = (a[:, None] - b).reshape(-1, 3)
+        centers = np.unique(diff, axis=0)
+        indices = (centers[:, None] + offsets).reshape(-1, 3)
+        # Include the reverse pairs, then keep only the positive half.
+        grid = np.unique(np.vstack((indices, -indices)), axis=0)
+        yield grid[(len(grid) + 1) // 2 :]
+
+
+def _image_shifts(coords, lattice, gap):
+    """Yield both directions for water and retained-site checks."""
+    for indices in _image_batches(coords, lattice, gap):
+        shifts = indices @ lattice
+        yield from shifts
+        yield from -shifts
+
+
+def _image_clash(coords, lattice, gap, pairs, tree):
+    """Keep the clash with the smallest sampled distance across all batches."""
+    best = np.inf
+    clash = None
+    for indices in _image_batches(coords, lattice, gap):
+        shifts = indices @ lattice
+        distances, ids = pairs.query(shifts)
+        for j in np.argsort(distances):
+            if distances[j] >= best:
+                break
+            if distances[j] < gap:
+                delta = pairs.data[ids[j]] - shifts[j]
+            else:
+                dist, nearest = tree.query(coords + shifts[j], distance_upper_bound=gap)
+                atom = dist.argmin()
+                if dist[atom] >= gap:
+                    continue
+                delta = coords[nearest[atom]] - coords[atom] - shifts[j]
+            best = distances[j]
+            clash = indices[j], delta
+            break
+    return clash
 
 
 def _frame(kind):
@@ -261,32 +315,23 @@ def _fit_cell(coords, kind, cutoff, search=True, dimensions=None, orient=True):
     frames = _frame(kind) @ np.transpose(rotations, (0, 2, 1))
     lengths = np.full((len(frames), 3), gap) if dimensions is None else dims[None, :]
     queue = [(np.prod(d), i) for i, d in enumerate(lengths)]
-    while queue:
+    # Every rejected trial is either resized and requeued or raises.
+    while True:
         _, i = heapq.heappop(queue)
         dims = lengths[i]
         lattice = dims[:, None] * frames[i]
-        indices = _image_indices(coords, lattice, gap)
-        shifts = indices @ lattice
-        distances, ids = pairs.query(shifts)
-        for j in np.argsort(distances):
-            if distances[j] < gap:
-                delta = pairs.data[ids[j]] - shifts[j]
-                break
-            dist, nearest = tree.query(coords + shifts[j], distance_upper_bound=gap)
-            atom = dist.argmin()
-            if dist[atom] < gap:
-                delta = coords[nearest[atom]] - coords[atom] - shifts[j]
-                break
-        else:
+        clash = _image_clash(coords, lattice, gap, pairs, tree)
+        if clash is None:
             return tuple(dims), rotations[i]
+        index, delta = clash
         if dimensions is not None:
             raise ValueError("box_dims violate the minimum periodic solute separation")
         # Move the offending translation to the surface of the gap sphere.
         # For independent lengths, try each group and keep the cheapest increase.
         choices = []
-        for axis in np.unique(axes[indices[j] != 0]):
+        for axis in np.unique(axes[index != 0]):
             group = axes == axis
-            direction = (indices[j] * group) @ frames[i]
+            direction = (index * group) @ frames[i]
             q = delta @ direction
             norm = direction @ direction
             step = (
@@ -972,8 +1017,8 @@ class Solvator:
 
         # Opposite RHDO vertices can meet across translation (1, -2, 1).
         lattice = np.diag(self.box_dims) @ _LATTICES.get(kind, np.eye(3))
-        images = _image_indices(oxygen, lattice, cutoff) @ lattice
-        shifts = np.vstack((np.zeros(3), images, -images))
+        # All water sites are in one cell, so reuse its small neighbor list.
+        shifts = np.array([np.zeros(3), *_image_shifts(oxygen, lattice, cutoff)])
         tile_count = len(self.water_unit_coords.reshape(-1, 3, 3))
         target = round(self._calculate_solvent_volume() * tile_count / BOXWIDTH**3)
         chosen = []
@@ -1008,10 +1053,9 @@ class Solvator:
             sites = np.asarray(ions + retained)
             coords = np.vstack((self.coords, sites))
             gap = max(MIN_OO_DISTANCE, self.solvcut)
-            shifts = _image_indices(coords, lattice, gap) @ lattice
             tree = KDTree(coords)
             water = KDTree(retained) if retained else None
-            for shift in np.vstack((shifts, -shifts)):
+            for shift in _image_shifts(coords, lattice, gap):
                 if tree.query(sites + shift)[0].min() < self.solvcut or (
                     water is not None
                     and water.query(water.data + shift)[0].min() < MIN_OO_DISTANCE

@@ -19,6 +19,8 @@ from crimm.Modeller.Solvator import (
     CRYSTAL_TYPES,
     Solvator,
     _fit_cell,
+    _image_batches,
+    _image_clash,
     _rotations,
 )
 from crimm.StructEntities.Model import Model
@@ -369,6 +371,20 @@ def test_periodic_water_box(kind):
             shift = image @ lattice
             assert np.max(np.abs(oxygen @ shift)) <= shift @ shift / 2 + 1e-6
             assert tree.query(oxygen + shift)[0].min() >= 2.4 - 1e-6
+
+
+def test_long_diagonal_solute_keeps_the_closest_image_across_batches():
+    # Only the two endpoints coincide across images of this 2 Å trial cell.
+    coords = np.arange(17)[:, None] * [4.125, -4.25, 4.375]
+    lattice = 2 * np.eye(3)
+    batches = list(_image_batches(coords, lattice, 2))
+    assert len(batches) > 1
+    assert max(map(len, batches)) < 1000
+
+    pairs = cKDTree((coords[:, None] - coords).reshape(-1, 3))
+    index, delta = _image_clash(coords, lattice, 2, pairs, cKDTree(coords))
+    np.testing.assert_array_equal(index @ lattice, coords[-1] - coords[0])
+    np.testing.assert_array_equal(delta, np.zeros(3))
 
 
 def test_fixed_lengths_respect_image_gap():
