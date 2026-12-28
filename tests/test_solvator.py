@@ -174,8 +174,12 @@ def test_oriented_face_padding(organized_model, kind, projection):
         atom.coord = corners[i] if i < 8 else np.zeros(3)
     model.transform(np.array([[0.8, -0.6, 0], [0.6, 0.8, 0], [0, 0, 1]]), np.zeros(3))
     solvator = Solvator(model)
+    estimate = solvator.suggest_optimal_crystal(cutoff=2, candidates=["cube", kind])
     solvator.solvate(box_type=kind, cutoff=2)
     assert solvator.box_dims[0] / 2 - projection == pytest.approx(2)
+    assert estimate["volumes"][kind] == pytest.approx(
+        solvator._calculate_solvent_volume()
+    )
 
 
 def test_all_models_use_same_orientation(load_structure):

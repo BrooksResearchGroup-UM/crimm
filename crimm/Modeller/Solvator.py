@@ -90,7 +90,7 @@ CRYSTAL_TYPES = {
         name="Truncated Octahedron",
         charmm_name="OCTA",
         dof=1,
-        volume_factor=0.77,  # (4*sqrt(3)/9) ≈ 0.77
+        volume_factor=4 * math.sqrt(3) / 9,
         angles=(109.4712206344907, 109.4712206344907, 109.4712206344907),
         supports_solvation=True,
     ),
@@ -98,7 +98,7 @@ CRYSTAL_TYPES = {
         name="Rhombic Dodecahedron",
         charmm_name="RHDO",
         dof=1,
-        volume_factor=0.707,  # sqrt(0.5) ≈ 0.707
+        volume_factor=math.sqrt(0.5),
         angles=(60.0, 90.0, 60.0),
         supports_solvation=True,
     ),
@@ -122,7 +122,7 @@ CRYSTAL_TYPES = {
         name="Hexagonal",
         charmm_name="HEXA",
         dof=2,
-        volume_factor=0.866,  # sqrt(0.75) ≈ 0.866
+        volume_factor=math.sqrt(0.75),
         angles=(90.0, 90.0, 120.0),
         supports_solvation=True,
     ),
@@ -185,6 +185,21 @@ TIP3_def = _topo_def["TIP3"]
 OH2 = TIP3_def["OH2"].create_new_atom()
 H1 = TIP3_def["H1"].create_new_atom()
 H2 = TIP3_def["H2"].create_new_atom()
+
+
+def _cell_extents(points, kind):
+    """Return the unpadded cell lengths in the coordinate frame used by CrystalSDF."""
+    if kind in ("octa", "rhdo"):
+        return np.full(3, 2 * SDF_FUNCTIONS_BATCH[kind](points, 0).max())
+    if kind == "hexa":
+        width = 2 * SDF_FUNCTIONS_BATCH[kind](points, 0, np.inf).max()
+        return np.array([width, width, 2 * np.abs(points[:, 2]).max()])
+    extents = np.ptp(points, axis=0)
+    if kind == "cube":
+        extents[:] = extents.max()
+    elif kind == "tetra":
+        extents[:2] = extents[:2].max()
+    return extents
 
 
 ## TODO(#65): deal with atom serial number > 99999 for larger structures (e.g. 1A8I)
@@ -320,32 +335,22 @@ class Solvator:
             if not CRYSTAL_TYPES[c].supports_solvation:
                 raise ValueError(f"Crystal type '{c}' does not support solvation")
 
-        # Extract coordinates from model EXCLUDING water and ion chains
-        # This matches solvation behavior where waters are removed before orientation
+        # Use the same PCA and coordinate rounding as default solvation.
+        # Retained ions affect the orientation, but only the solute sets the size.
         coords = self._extract_coords(self.model, non_solvent_only=True)
-
-        # Simulate orient_coords_ortho: PCA with axis sorting by singular values
-        # This matches exactly what happens during solvation with ortho orientation
-        centered = coords - coords.mean(axis=0)
-        U, S, Vt = np.linalg.svd(centered, full_matrices=False)
-
-        # Sort principal components by decreasing singular values (largest variance first)
-        sort_idx = np.argsort(S)[::-1]
-        rotation = Vt[sort_idx].T
-
-        # Ensure right-handed coordinate system
-        if np.linalg.det(rotation) < 0:
-            rotation[:, -1] *= -1
-
-        # Apply rotation to get oriented coordinates
-        oriented_coords = centered @ rotation
-
-        # Get extents after orientation (now sorted: largest on X, smallest on Z)
-        extents = np.ptp(oriented_coords, axis=0)
-
-        # These are already sorted by the SVD-based orientation
-        # extents[0] >= extents[1] >= extents[2] (approximately)
-        sorted_extents = extents  # Already sorted by orientation
+        coorman = CoordManipulator()
+        coorman.coords = np.array(
+            [
+                atom.coord
+                for chain in self.model
+                if chain.chain_type != "Solvent"
+                and not (chain.chain_type == "Ion" and chain.source == "generated")
+                for atom in chain.get_atoms(include_alt=False)
+            ]
+        )
+        coorman.op_mat = coorman._find_pca_operators(sort_by_extent=True)
+        oriented_coords = coorman.apply_coords(coords)
+        sorted_extents = np.ptp(oriented_coords, axis=0)
 
         # Calculate aspect ratios
         aspect_xy = (
@@ -363,35 +368,14 @@ class Solvator:
         else:
             shape = "intermediate"
 
-        # Calculate volumes for each candidate
         volumes = {}
-        for crystal_type in candidates:
-            if crystal_type == "ortho":
-                # Orthorhombic: use actual extents from orientation
-                dims = sorted_extents + 2 * cutoff
-                vol = dims[0] * dims[1] * dims[2]
-            elif crystal_type == "tetra":
-                # Tetragonal: a=b (max of X,Y), c (Z)
-                a = max(sorted_extents[0], sorted_extents[1]) + 2 * cutoff
-                c = sorted_extents[2] + 2 * cutoff
-                vol = a * a * c
-            elif crystal_type == "hexa":
-                # Hexagonal: a=b (max of X,Y), c (Z with smallest extent)
-                # Volume = sqrt(3)/2 * a² * c ≈ 0.866 * a² * c
-                a = max(sorted_extents[0], sorted_extents[1]) + 2 * cutoff
-                c = sorted_extents[2] + 2 * cutoff
-                vol = 0.866 * a * a * c
-            else:
-                # Isotropic types (cube, octa, rhdo) use max extent
-                box_dim = sorted_extents.max() + 2 * cutoff
-                vol_factor = CRYSTAL_TYPES[crystal_type].volume_factor
-                vol = vol_factor * (box_dim**3)
-            volumes[crystal_type] = vol
+        for kind in candidates:
+            dims = _cell_extents(oriented_coords, kind) + 2 * cutoff
+            volumes[kind] = CRYSTAL_TYPES[kind].volume_factor * math.prod(dims)
 
-        # Find minimum volume
         recommended = min(volumes, key=volumes.get)
         min_vol = volumes[recommended]
-        cube_vol = volumes.get("cube", min_vol)
+        cube_vol = (sorted_extents.max() + 2 * cutoff) ** 3
 
         # Generate reason with savings percentage
         savings = (cube_vol - min_vol) / cube_vol * 100 if cube_vol > 0 else 0
@@ -578,59 +562,18 @@ class Solvator:
         )
 
         def extents_in_cell(coords):
-            if box_type not in _TO_CHARMM:
-                return np.ptp(coords, axis=0)
             # PCA coordinates are already in the SDF frame until the final rotation.
-            points = coords
-            if not orient_coords:
-                points = (coords - self.box_center) @ _TO_CHARMM[box_type].T
-            sdf = SDF_FUNCTIONS_BATCH[box_type]
-            if box_type == "hexa":
-                width = 2 * sdf(points, 0, np.inf).max()
-                return np.array([width, width, 2 * np.abs(points[:, 2]).max()])
-            return np.full(3, 2 * sdf(points, 0).max())
+            if not orient_coords and box_type in _TO_CHARMM:
+                coords = (coords - self.box_center) @ _TO_CHARMM[box_type].T
+            return _cell_extents(coords, box_type)
 
         min_box_dim = extents_in_cell(self._extract_coords(self.model))
-        extents = extents_in_cell(self.coords)
-
-        if self.box_type in ("cube", "octa", "rhdo"):
-            # Isotropic boxes: use max extent
-            self.box_dim = extents.max() + 2 * self.cutoff
-            self.box_dims = (self.box_dim, self.box_dim, self.box_dim)
-        elif self.box_type == "ortho":
-            # Orthorhombic: use actual extents for each dimension
-            if box_dims is not None:
-                self.box_dims = tuple(box_dims)
-            else:
-                self.box_dims = tuple(extents + 2 * self.cutoff)
-            self.box_dim = max(self.box_dims)  # For compatibility
-        elif self.box_type == "tetra":
-            # Tetragonal: a=b, c can be different
-            if box_dims is not None:
-                self.box_dims = tuple(box_dims)
-            else:
-                a = max(extents[0], extents[1]) + 2 * self.cutoff
-                c = extents[2] + 2 * self.cutoff
-                self.box_dims = (a, a, c)
-            self.box_dim = max(self.box_dims)
-        elif self.box_type == "hexa":
-            # Hexagonal: a=b, c can be different
-            if box_dims is not None:
-                self.box_dims = tuple(box_dims)
-            else:
-                a = max(extents[0], extents[1]) + 2 * self.cutoff
-                c = extents[2] + 2 * self.cutoff
-                self.box_dims = (a, a, c)
-            self.box_dim = max(self.box_dims)
+        if box_dims is not None and box_type in ("ortho", "tetra", "hexa"):
+            self.box_dims = tuple(box_dims)
         else:
-            # Fallback for any other type
-            self.box_dim = extents.max() + 2 * self.cutoff
-            self.box_dims = (self.box_dim, self.box_dim, self.box_dim)
-        if (
-            self.box_dims[0] < min_box_dim[0]
-            or self.box_dims[1] < min_box_dim[1]
-            or self.box_dims[2] < min_box_dim[2]
-        ):
+            self.box_dims = tuple(extents_in_cell(self.coords) + 2 * cutoff)
+        self.box_dim = max(self.box_dims)
+        if np.any(self.box_dims < min_box_dim):
             raise ValueError(
                 f"Calculated box dimensions {self.box_dims}Å are smaller than existing "
                 f"solvent molecule extents {min_box_dim}Å. Increase cutoff or provide "
@@ -1344,7 +1287,7 @@ class Solvator:
             raise ValueError("Box dimensions not set. Run solvate() first.")
 
         volume_factor = BOX_VOLUME_FACTORS.get(self.box_type, 1.0)
-        return volume_factor * (self.box_dim**3)
+        return volume_factor * math.prod(self.box_dims)
 
     def _calculate_n0(self, n_water: int, concentration: float) -> float:
         """Calculate N₀ (number of neutral ion pairs) for target concentration.
