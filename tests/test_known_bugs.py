@@ -4,16 +4,29 @@ Each test states the correct behaviour. The change that fixes a bug removes its 
 moves the test to the module it belongs to.
 """
 
+import glob
 import io
+import os
+import subprocess
+import sys
 import warnings
 
+import numpy as np
 import pytest
 from conftest import DATA_DIR, parse_structure
 
 from crimm.IO import MMCIFParser
 from crimm.Modeller import LoopBuilder, TopologyGenerator
-from crimm.Modeller.TopoLoader import ResidueTopologySet, rtf_path_dict
-from crimm.StructEntities.Residue import DisorderedResidue, Residue
+from crimm.Modeller.TopoLoader import (
+    CGENFFTopologyLoader,
+    CGENFFTopologySet,
+    HeterogenTopology,
+    ResidueTopologySet,
+    rtf_path_dict,
+)
+from crimm.StructEntities.Atom import Atom
+from crimm.StructEntities.Chain import Heterogens
+from crimm.StructEntities.Residue import DisorderedResidue, Heterogen, Residue
 from crimm.Utils import query_db
 
 LOADABLE = ("protein", "nucleic", "lipid", "carb", "ethers", "water_ions")
@@ -236,3 +249,90 @@ def test_overlapping_junction_warns():
     if builder.build_report[0]["junction_CN"]["before"] > 1.0:
         raise ValueError("the changed template does not overlap the chain")
     assert any("31-40 (before" in str(w.message) for w in caught)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="#233: the N of a CT3 cap is placed at a fixed N-CA-C-NT dihedral of 180 degrees, "
+    "whatever the position of the O",
+)
+def test_c_terminal_cap_is_opposite_the_carbonyl_oxygen(shared_prepared):
+    last = shared_prepared("1ubq")["A"].residues[-1]
+    # 2.25 A apart in an amide; 0.86 A here
+    assert last["O"] - last["NT"] == pytest.approx(2.25, abs=0.1)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ValueError,
+    reason="#234: an ion without a CHARMM definition stops the generation for the model",
+)
+def test_undefined_ion_does_not_stop_the_other_chains(organized_model):
+    """3PTB with its calcium changed to nickel, which water_ions.str does not have."""
+    model = organized_model("3ptb")
+    (ion,) = model.ion[0].residues
+    ion.resname = "NI"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True)
+    assert model.protein[0].topology is not None
+    assert model.ion[0].topology is None  # as for a ligand that is not defined
+
+
+ACETONITRILE = """\
+* Acetonitrile, as in cgenff.rtf
+*
+36 1
+
+RESI ACN           0.000 ! C2H3N
+GROUP
+ATOM C1   CG331   -0.17
+ATOM H11  HGA3     0.09
+ATOM H12  HGA3     0.09
+ATOM H13  HGA3     0.09
+ATOM C2   CG1N1    0.36
+ATOM N3   NG1T1   -0.46
+BOND C1  C2  C2  N3
+BOND C1  H11 C1  H12 C1  H13
+END
+"""
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="#235: dihedrals over a linear angle are generated, for which CGenFF has no "
+    "parameters",
+)
+def test_no_dihedral_over_a_linear_angle():
+    """CHARMM generates none (CHECKDH), so H-C-C#N must not be in the topology."""
+    pytest.importorskip("rdkit")
+    definitions = CGENFFTopologySet()
+    definitions.load_rtf_block(ACETONITRILE)
+    ligand = Heterogen(("H_ACN", 1, " "), "ACN", " ")
+    for i, name in enumerate(("C1", "H11", "H12", "H13", "C2", "N3")):
+        ligand.add(Atom(name, np.zeros(3), 0, 1, " ", name, i + 1, name[0]))
+    CGENFFTopologyLoader._apply_ligand_topology_definition(ligand, definitions["ACN"])
+    chain = Heterogens("A")
+    chain.add(ligand)
+    topology = HeterogenTopology().load_chain(chain)
+    assert len(topology.angles) == 7
+    assert not topology.dihedrals
+
+
+@pytest.mark.pycharmm
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="#236: cgenff.rtf is always appended, and CHARMM stops if there is nothing yet",
+)
+def test_cgenff_can_be_the_first_topology_in_charmm():
+    """As for a model that has only ligands. CHARMM ends the process, hence another one."""
+    if not glob.glob(os.path.join(os.environ.get("CHARMM_LIB_DIR", ""), "libchmm.*")):
+        pytest.skip("CHARMM library not found (set CHARMM_LIB_DIR)")
+    pytest.importorskip("pycharmm")
+    code = "from crimm.Adaptors import pyCHARMMAdaptors as a; a.load_cgenff_toppar(); "
+    code += "import os; os._exit(0)"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True)
+    assert done.returncode == 0
