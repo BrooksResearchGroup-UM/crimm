@@ -21,15 +21,16 @@ Sizes are rough: S is under a day, M is a few days, L is a week or more.
 
 ## Index of issues
 
-Milestones 1 to 7 on GitHub are Phases 0 to 6. The issues hold status and discussion; this file
+Milestones 1 to 7 on GitHub are Phases 0 to 6; milestone 8 is Phase 1b. The issues hold status and discussion; this file
 holds the order and the reasoning. List what is open with `gh issue list --milestone "<name>"`.
 Issue #105 does not exist.
 
 | Where | Issues |
 | --- | --- |
 | Phase 0: Safety net | #39 golden files, #40 ruff, #41 CI, #42 benchmarks, #107 CHARMM and pyCHARMM (closed 2026-10-28), #109 to #111 ruff follow-ups (ignored rules, repo-wide format, pre-commit). #40 to #42 closed when PR #108 merged (2026-10-26); #111 and the format half of #110 merged with PR #117 (2026-10-30); #109 and #110 closed by PR #126 (2026-11-02). **Phase 0 done 2026-11-02, milestone closed.** |
-| Phase 1: Bugs | #43, #44 (Stan), #45 to #49 (found by tests), #50 to #56, #57 (closed by PR #108, 2026-10-26), #59 (hotfix, needed by a downstream project), #58 (optional imports, 1.5), #112 (disulfide dihedrals, found by the pyCHARMM tests), #120 (PSF term order, found by the golden-file tests), #124 (blank segment IDs in a CRD written before the PSF). **2026-12-03: #43 to #45, #47 to #49, #51 to #56 and #120 merged; open: #50, #124, and the bugs found while fixing them (#161 to #165, #167, #178, #182, #183).** |
-| Phase 2: TODOs | #60 to #70 (planned here; each one's phase is decided when it starts), #87 (topology TODOs 16 to 21, resolved in Phase 4) |
+| Phase 1: Bugs | #43, #44 (Stan), #45 to #49 (found by tests), #50 to #56, #57 (closed by PR #108, 2026-10-26), #59 (hotfix, needed by a downstream project), #58 (optional imports, 1.5), #112 (disulfide dihedrals, found by the pyCHARMM tests), #120 (PSF term order, found by the golden-file tests), #124 (blank segment IDs in a CRD written before the PSF). **Phase 1 done 2026-12-28 (last: #46, #50, #112, #124), milestone closed.** |
+| Phase 1b: Bugs found along the way | #60 to #65, #129, #161 to #165, #167, #178, #195, #197, #200, #201, #208, #213 to #216, #223 to #225, in the order of 1.6 (approved 2026-12-28) |
+| Phase 2: TODOs | #66 to #70 (#60 to #65 moved to Phase 1b; planned here; each one's phase is decided when it starts), #87 (topology TODOs 16 to 21, resolved in Phase 4) |
 | Features, no milestone | #71 to #76 (TODOs 22 to 27) |
 | Phase 3: Refactor | #77 to #85, #127 (wider ruff rule set, moved from #110) |
 | Phase 4: Restructure | #86 to #95 |
@@ -148,6 +149,32 @@ and the marker is not removed.
 | #57 `pyflakes` findings | Unused imports and variables in `Solvator.py`, `StructureUtils.py`, `PropKaAdaptors.py`, `RDKitConverter.py`, `charmm_struct_prep.py`. | Remove. **Done: 2026-10-12, and in `Solvator.py` 2026-10-14 (`2b019d3`, Stan agreed). PR #108 closes it.** The unused variables left in `LoopBuilder.py` belong to #50. | S |
 | #124 `IO/CRDWriter.py`, `IO/CRDParser.py` | **Fixed (#124).** A CRD written before a PSF had blank segment IDs, because `PSFWriter` assigned them to the model in place, and `CRDParser` split lines on whitespace. Segids now come from topology generation only; both writers raise on a blank one, and `CRDParser` reads fixed columns. | `test_psf_crd.py::test_crd_parser_reads_blank_segids` | S |
 | #59 `Adaptors/RDKitConverter.py` (`RDKitHetConverter`, `heterogen_to_rdkit`) | Raises `TypeError` for a plain `Residue`, and `heterogen_to_rdkit` reads `pdbx_description`, which a residue read from a CRD file lacks. **Done 2026-10-30, PR #121**; a downstream project needs it (see the handoff). Issue #59. | Add a test with a plain `Residue` read from a CRD file; review the removed `TypeError`; then merge. | S |
+
+### 1.6 Bugs found along the way: Phase 1b (order approved 2026-12-28)
+
+Found while fixing Phase 1, by the PDB survey of 2026-12-24 and since. Fixed already: #133, #153,
+#166, #182, #183, #189, #190, #192, #199, #210, #212. Milestone "Phase 1b: Bugs found along the way". The open ones, in the order the owner approved:
+silent wrong output first, then the widest crashes (survey counts over 198,800 entries), then
+dependency chains, then narrow cases. Independent tracks can run side by side: parser (1 to 4,
+8, 10), topology (5 to 7, 9), nucleic acids (11, 12).
+
+| Order | Issue | Why at this place | Size |
+| --- | --- | --- | --- |
+| 1 | #213 copied chains share `het_resseq_lookup` | Returns the wrong residue without an error; 215 entries fail | S |
+| 2 | #224 `author_chain_id` of every chain is the entity's last | Silent; 99 of 200 entries; `reported_missing_res` too | S |
+| 3 | #223 links to a symmetry copy bonded inside the model | Silent S-S bonds of 40 Å (or 0 Å) reach the PSF | S |
+| 4 | #178 `PDBParser` drops HETATM residues and waters of a polymer's chain | Silently loses ligands and waters from most PDB files | S-M |
+| 5 | #214 a failed ACE chain corrupts `TopologyGenerator` | One entry breaks every later structure in a batch | S-M |
+| 6 | #208 disulfide on a terminal-patched cysteine | Widest crash: 5,703 entries. DISU applied per residue (part of #87) | M |
+| 7 | #162 `load_psf_crd` drops disulfide bonds | Same DISU code as #208 | S |
+| 8 | #215 modified and unmodified residue at one position | 124 entries; parser altloc matching | M |
+| 9 | #216 twelve bundled RTF files unloadable, with #61, #62, #60 | Unlocks modified residues; `cgenff.rtf` is needed by #161 | M |
+| 10 | #225 links to branched glycans dropped | N-glycosylation lost | M |
+| 11 | #63 and #165 DNA/RNA typing | DNA chains fail in 19% of entries, RNA in 36%; needed by 12 | S |
+| 12 | #164 3PO3, #163 nucleotide charge groups, #161 DNA reload | Follow 11 (and 9 for #161) | S, S, M |
+| 13 | #195, then #200 and #201: PDB input without SEQRES | Design decided 2026-12-07; changes behaviour | M-L |
+| 14 | #65 atom serials above 99,999 | Solvated systems; before a release | S-M |
+| 15 | #64, #167, #197, #129 | Narrow cases; #197 needs a decision, #129 deferred by the owner | S each |
 
 ### 1.5 Make rdkit and nglview optional at import time (#58)
 
