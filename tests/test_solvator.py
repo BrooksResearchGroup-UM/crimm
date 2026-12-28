@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from scipy.linalg import sqrtm
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
 
 from crimm.Modeller.CrystalSDF import (
     sdf_hexagonal,
@@ -155,6 +156,22 @@ def test_cell_rotations_preserve_handedness():
     for kind in SHAPES:
         matrices.extend(_rotations(kind, True))
     np.testing.assert_allclose(np.linalg.det(matrices), 1.0, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("method", [None, "default", "octa"])
+def test_solvation_moves_all_alternate_locations(organized_model, method):
+    model = organized_model("1ejg")
+    atoms = list(model.protein[0].get_atoms(include_alt=True))
+    alternates = [a for a in atoms if a.altloc != " "]
+    anchors = [a for a in atoms if a.altloc == " "][:5]
+
+    def distances():
+        return cdist([a.coord for a in alternates], [a.coord for a in anchors])
+
+    before = distances()
+    Solvator(model).solvate(orient_method=method)
+    # CoordManipulator rounds each coordinate to four decimal places.
+    np.testing.assert_allclose(distances(), before, atol=2e-4)
 
 
 def test_existing_waters_removed_by_default(prepared_model):

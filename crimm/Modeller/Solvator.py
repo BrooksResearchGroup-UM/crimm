@@ -305,8 +305,8 @@ class Solvator:
     The initial distance between the solute and its periodic copies is at
     least twice cutoff. Water oxygens closer than solvcut to any copy are
     removed. The solute can extend beyond the primary cell.
-    If altloc atoms exist in the entity, the first altloc atoms will be used to
-    determine water molecules location during solvation.
+    The selected alternate locations determine the fit and water placement.
+    All alternate locations move with the solute.
 
     Parameters
     ----------
@@ -604,7 +604,9 @@ class Solvator:
             else:
                 translation = np.zeros(3)
             target = self.model.parent if self.model.parent is not None else self.model
-            target.transform(rotation, translation)
+            # Expand alternate residues as well as alternate atom locations.
+            for atom in target.get_atoms(include_alt=True):
+                atom.transform(rotation, translation)
             self.coords = self._extract_coords(self.model, non_solvent_only=True)
             self.box_center = np.zeros(3)
         else:
@@ -612,8 +614,7 @@ class Solvator:
         return self._solvate_model()
 
     def _extract_coords(self, entity, non_solvent_only: bool = False) -> np.ndarray:
-        """Extracts coordinates from entity. If any altloc atoms are present,
-        only the first altloc atoms will be included in the returned array.
+        """Extract coordinates using the selected alternate locations.
         Parameters
         ----------
         entity : Structure, Model, or Chain level entity
