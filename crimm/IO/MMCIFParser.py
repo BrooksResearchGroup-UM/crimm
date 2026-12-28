@@ -97,6 +97,16 @@ def _transform(chain, matrix, vector):
         atom.coord = coord.astype("f")
 
 
+def _links_symmetry_copies(connect):
+    """Whether a struct_conn record joins atoms under different symmetry
+    operators, i.e. links to a crystallographic copy (#223)."""
+    first = getattr(connect, "ptnr1_symmetry", None)
+    second = getattr(connect, "ptnr2_symmetry", None)
+    if first in (None, "?", ".") or second in (None, "?", "."):
+        return False
+    return str(first) != str(second)
+
+
 class MMCIFParser:
     """Parser class for standard mmCIF files from PDB"""
 
@@ -620,10 +630,16 @@ class MMCIFParser:
         }
 
         conn_dict = {}
+        to_symmetry_copy = {}
         for connect in struct_conn:
             conn_type = connect.conn_type_id
             if conn_type not in conn_dict:
                 conn_dict[conn_type] = []
+            if _links_symmetry_copies(connect):
+                # The partner is a crystallographic copy the model does not hold;
+                # applied inside the model it would bond the wrong atoms (#223).
+                to_symmetry_copy[conn_type] = to_symmetry_copy.get(conn_type, 0) + 1
+                continue
             cur_connect = []
             for i in (1, 2):
                 cur_label_dict = {k: v.format(i) for k, v in label_dict.items()}
@@ -635,4 +651,11 @@ class MMCIFParser:
                 cur_connect.append(record_dict)
             else:
                 conn_dict[conn_type].append(tuple(cur_connect))
+        if to_symmetry_copy:
+            counts = ", ".join(f"{n} {kind}" for kind, n in to_symmetry_copy.items())
+            warnings.warn(
+                f"Left out {counts} connection record(s) to a symmetry copy "
+                "(ptnr1_symmetry and ptnr2_symmetry differ): the partner is not "
+                "in the deposited model."
+            )
         self._structure_builder.set_connect(conn_dict)
