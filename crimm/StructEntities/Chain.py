@@ -1,4 +1,5 @@
 import warnings
+from copy import copy as _shallow_copy
 from typing import Dict, List, Tuple
 
 from Bio.Data.PDBData import (
@@ -233,6 +234,30 @@ class Chain(BaseChain):
         }
         self.het_resseq_lookup = {}
 
+    # Mutable attributes that a copy gets its own shallow copy of (#213)
+    _copied_attributes = ("undefined_res",)
+
+    def copy(self):
+        """Copy the chain and its residues.
+
+        The copy gets its own residue lookup (``het_resseq_lookup``) and its own
+        copies of the lists and dicts in ``_copied_attributes``, so adding a
+        residue to one chain does not change residue lookup in the other (#213).
+        """
+        shallow = _shallow_copy(self)
+        shallow.child_list = []
+        shallow.child_dict = {}
+        shallow.xtra = _shallow_copy(self.xtra)
+        shallow.het_resseq_lookup = {}
+        for name in self._copied_attributes:
+            value = getattr(self, name, None)
+            if value is not None:
+                setattr(shallow, name, _shallow_copy(value))
+        shallow.detach_parent()
+        for child in self.child_list:
+            shallow.add(child.copy())
+        return shallow
+
     def add(self, residue):
         """Add a child to the Entity. Overwrite the Biopython Chain.add method"""
         entity_id = residue.get_id()
@@ -325,6 +350,13 @@ class PolymerChain(Chain):
     construction.
     This is the default class for polypeptide and polynucleotide parsed from mmCIF.
     """
+
+    _copied_attributes = (
+        "undefined_res",
+        "reported_res",
+        "reported_missing_res",
+        "seq_lookup",
+    )
 
     def __init__(
         self,
