@@ -137,9 +137,7 @@ def pipeline(cgenff_path, tmp_path_factory):
 
         # 5. solvate, add ions, load the solvated system
         solvator = Solvator(model)
-        solvator.solvate(
-            cutoff=8.0, solvcut=2.1, remove_existing_water=False, orient_coords=False
-        )
+        solvator.solvate(cutoff=8.0, solvcut=2.1, remove_existing_water=False)
         solvator.add_balancing_ions()
         pca.empty_charmm()
         pca.load_model(model)
@@ -154,13 +152,14 @@ def pipeline(cgenff_path, tmp_path_factory):
             for res in chain
         }
         box = solvator.box_dim
-        crystal.define_cubic(box)
+        assert solvator.box_type == "octa"
+        crystal.define_octa(box)
         crystal.build(box / 2)
         for segid in solute_segids:
-            image.setup_segment(0.0, 0.0, 0.0, segid)
-        image.setup_residue(0.0, 0.0, 0.0, "TIP3")
+            image.setup_segment(*solvator.box_center, segid)
+        image.setup_residue(*solvator.box_center, "TIP3")
         for ion in {res.resname for chain in model.ion for res in chain}:
-            image.setup_residue(0.0, 0.0, 0.0, ion)
+            image.setup_residue(*solvator.box_center, ion)
         cutnb = min(box / 2, 12.0)
         script = nonbonded(
             pycharmm,

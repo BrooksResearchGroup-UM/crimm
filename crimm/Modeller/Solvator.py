@@ -2,6 +2,7 @@
 or Chain level entity with water molecules.
 """
 
+import heapq
 import math
 import os
 import random
@@ -14,6 +15,7 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy.linalg import polar
 from scipy.spatial import KDTree
+from scipy.spatial.transform import Rotation
 
 from crimm import Data
 from crimm.Data.components_dict import CHARMM_PDB_ION_NAMES
@@ -189,21 +191,6 @@ H1 = TIP3_def["H1"].create_new_atom()
 H2 = TIP3_def["H2"].create_new_atom()
 
 
-def _cell_extents(points, kind):
-    """Return the unpadded cell lengths in the coordinate frame used by CrystalSDF."""
-    if kind in ("octa", "rhdo"):
-        return np.full(3, 2 * SDF_FUNCTIONS_BATCH[kind](points, 0).max())
-    if kind == "hexa":
-        width = 2 * SDF_FUNCTIONS_BATCH[kind](points, 0, np.inf).max()
-        return np.array([width, width, 2 * np.abs(points[:, 2]).max()])
-    extents = np.ptp(points, axis=0)
-    if kind == "cube":
-        extents[:] = extents.max()
-    elif kind == "tetra":
-        extents[:2] = extents[:2].max()
-    return extents
-
-
 ## TODO(#65): deal with atom serial number > 99999 for larger structures (e.g. 1A8I)
 def _image_indices(coords, lattice, gap):
     """Half of the nonzero translations that can put atoms within gap (Å)."""
@@ -221,15 +208,103 @@ def _frame(kind):
     return _LATTICES.get(kind, np.eye(3)) @ _TO_CHARMM.get(kind, np.eye(3))
 
 
+def _rotations(kind, search):
+    """Sample proper rotations of the PCA axes, including the original pose."""
+    frame = _TO_CHARMM.get(kind, np.eye(3))
+    yield frame
+    if not search:
+        return
+    yield np.eye(3)
+    # Sample six directions and 15-degree spins about each principal axis.
+    spins = Rotation.from_euler(
+        "x", np.arange(0, 180, 15)[:, None], degrees=True
+    ).as_matrix()
+    for direction in (
+        np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 1, 1], [2, 1, 0]])
+        @ frame
+    ):
+        u = direction / np.linalg.norm(direction)
+        v = np.cross(u, np.eye(3)[np.argmin(abs(u))])
+        v /= np.linalg.norm(v)
+        basis = np.stack([u, v, np.cross(u, v)])
+        for axis in range(3):
+            yield from np.roll(spins @ basis, axis, axis=1)
+
+
+def _fit_cell(coords, kind, cutoff, search=True, dimensions=None, orient=True):
+    """Find a low-volume cell with at least 2*cutoff Å between solute images."""
+    gap = 2.0 * cutoff
+    if not np.isfinite(gap) or gap <= 0:
+        raise ValueError("cutoff must be finite and positive")
+    axes = np.array(
+        {"ortho": [0, 1, 2], "hexa": [0, 0, 2], "tetra": [0, 0, 2]}.get(kind, [0, 0, 0])
+    )
+    if dimensions is not None:
+        dims = np.asarray(dimensions, dtype=float)
+        if (
+            dims.shape != (3,)
+            or not np.isfinite(dims).all()
+            or min(dims) < gap
+            or not np.array_equal(dims, dims[axes])
+        ):
+            raise ValueError(
+                "box_dims must match the crystal symmetry and be at least twice cutoff"
+            )
+    # Use a bounded subset of real displacements only to skip impossible sizes.
+    # A candidate always passes through the full atom tree before acceptance.
+    sample = coords[:: math.ceil(len(coords) / 256)]
+    pairs = KDTree((sample[:, None] - sample).reshape(-1, 3))
+    tree = KDTree(coords)
+    rotations = (
+        list(_rotations(kind, search and dimensions is None)) if orient else [np.eye(3)]
+    )
+    frames = _frame(kind) @ np.transpose(rotations, (0, 2, 1))
+    lengths = np.full((len(frames), 3), gap) if dimensions is None else dims[None, :]
+    queue = [(np.prod(d), i) for i, d in enumerate(lengths)]
+    while queue:
+        _, i = heapq.heappop(queue)
+        dims = lengths[i]
+        lattice = dims[:, None] * frames[i]
+        indices = _image_indices(coords, lattice, gap)
+        shifts = indices @ lattice
+        distances, ids = pairs.query(shifts)
+        for j in np.argsort(distances):
+            if distances[j] < gap:
+                delta = pairs.data[ids[j]] - shifts[j]
+                break
+            dist, nearest = tree.query(coords + shifts[j], distance_upper_bound=gap)
+            atom = dist.argmin()
+            if dist[atom] < gap:
+                delta = coords[nearest[atom]] - coords[atom] - shifts[j]
+                break
+        else:
+            return tuple(dims), rotations[i]
+        if dimensions is not None:
+            raise ValueError("box_dims violate the minimum periodic solute separation")
+        # Move the offending translation to the surface of the gap sphere.
+        # For independent lengths, try each group and keep the cheapest increase.
+        choices = []
+        for axis in np.unique(axes[indices[j] != 0]):
+            group = axes == axis
+            direction = (indices[j] * group) @ frames[i]
+            q = delta @ direction
+            norm = direction @ direction
+            step = (
+                q + math.sqrt(max(0.0, q * q + norm * (gap**2 - delta @ delta)))
+            ) / norm
+            trial = dims.copy()
+            trial[group] += step + 1e-6
+            choices.append(trial)
+        lengths[i] = min(choices, key=np.prod)
+        heapq.heappush(queue, (np.prod(lengths[i]), i))
+
+
 class Solvator:
     """Solvates a Structure, Model, or Chain level entity with water molecules.
-    The solvated entity will be returned as a Model level entity. The solvated
-    entity will be centered in a cubic box with side length equal to the
-    maximum dimension of the entity plus the cutoff distance. (i.e., Coordinates
-    will be oriented using CoordManipulator.orient_coords() before solvation.)
-    The solvcut distance is the distance from the solute at which water
-    molecules will be removed. The solvcut distance is used to remove water
-    molecules that are too close to the solute.
+    The solvated entity will be returned as a Model level entity.
+    The initial distance between the solute and its periodic copies is at
+    least twice cutoff. Water oxygens closer than solvcut to any copy are
+    removed. The solute can extend beyond the primary cell.
     If altloc atoms exist in the entity, the first altloc atoms will be used to
     determine water molecules location during solvation.
 
@@ -246,29 +321,10 @@ class Solvator:
     >>> from crimm import fetch_rcsb
     >>> from crimm.Modeller.Solvator import Solvator
 
-    >>> model = fetch_rcsb('5igv')
-    >>> solvator = Solvator(model)
-    >>> water_chains = solvator.solvate(
-            cutoff=8.0, solvcut=2.1, remove_existing_water=True
-        )
-    >>> solvent_chains = [
-        chain for chain in model if chain.chain_type == 'Solvent'
-    ]
+    >>> solvator = Solvator(fetch_rcsb("5igv"))
+    >>> waters = solvator.solvate()  # orient the solute and build CHARMM OCTA
 
-    Note that water chains are named W[A-Z]. All waters are placed in a single chain
-    (PSF/CRD extended format supports residue numbers up to 10 digits).
-    >>> water_chains
-    [<Solvent id=WA Residues=12485>]
-    >>> solvator.water_box_coords.shape # shape in (N waters, 3 atoms, 3 coords)
-    (12485, 3, 3)
-    >>> chain = structure[1]['A'] # get chain A from the first model
-    >>> solvated_chain = solvator.solvate(chain)
-
-    More water molecules are added to solvate the chain since the ligands are
-    not included in the solvation process
-    >>> solvator.water_box_coords.shape
-    (12531, 3, 3)
-
+    To compare shapes before adding water, call suggest_optimal_crystal().
     """
 
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -304,25 +360,32 @@ class Solvator:
     def get_model(self):
         return self.model
 
+    def _solute_pca(self):
+        """Use the same solute axes for comparison and placement, excluding water and ions."""
+        coords = self._extract_coords(self.model, non_solvent_only=True)
+        if len(coords) == 0:
+            raise ValueError("No solute atoms to orient")
+        center = coords.mean(axis=0)
+        centered = coords - center
+        axes = np.linalg.svd(centered, full_matrices=len(coords) < 3)[2]
+        if np.linalg.det(axes) < 0:
+            axes[-1] *= -1
+        return centered @ axes.T, center, axes.T
+
     def suggest_optimal_crystal(
         self, cutoff: float = 9.0, candidates: list = None
     ) -> dict:
-        """Suggest optimal crystal type based on molecule geometry.
+        """Compare fitted crystal volumes without modifying the model.
 
-        Analyzes the molecule's bounding box dimensions after PCA orientation
-        and calculates the solvent volume for each candidate crystal type.
-        Returns the type that minimizes total solvent volume.
-
-        The function simulates the orientation that would be applied during
-        solvation to provide accurate volume estimates.
+        Return the smallest sampled box for the default solute orientation
+        search. The recommendation does not change the default OCTA box.
 
         Parameters
         ----------
         cutoff : float, optional
-            Minimum distance from solute to box edge in Angstroms (default: 9.0)
+            Half the minimum solute-image distance in Å (default: 9.0).
         candidates : list, optional
-            List of crystal types to consider.
-            Default: ['cube', 'octa', 'rhdo', 'ortho']
+            Shapes to compare. Defaults to all six supported solvation shapes.
 
         Returns
         -------
@@ -344,31 +407,21 @@ class Solvator:
         >>> solvator.solvate(cutoff=10.0, box_type=result['recommended'])
         """
         if candidates is None:
-            candidates = ["cube", "octa", "rhdo", "ortho"]
+            candidates = [
+                key for key, cell in CRYSTAL_TYPES.items() if cell.supports_solvation
+            ]
 
-        # Validate candidates
+        if not candidates:
+            raise ValueError("Provide at least one candidate crystal type")
+
         for c in candidates:
             if c not in CRYSTAL_TYPES:
                 raise ValueError(f"Unknown crystal type: {c}")
             if not CRYSTAL_TYPES[c].supports_solvation:
                 raise ValueError(f"Crystal type '{c}' does not support solvation")
 
-        # Use the same PCA and coordinate rounding as default solvation.
-        # Retained ions affect the orientation, but only the solute sets the size.
-        coords = self._extract_coords(self.model, non_solvent_only=True)
-        coorman = CoordManipulator()
-        coorman.coords = np.array(
-            [
-                atom.coord
-                for chain in self.model
-                if chain.chain_type != "Solvent"
-                and not (chain.chain_type == "Ion" and chain.source == "generated")
-                for atom in chain.get_atoms(include_alt=False)
-            ]
-        )
-        coorman.op_mat = coorman._find_pca_operators(sort_by_extent=True)
-        oriented_coords = coorman.apply_coords(coords)
-        sorted_extents = np.ptp(oriented_coords, axis=0)
+        oriented_coords, _, _ = self._solute_pca()
+        sorted_extents = np.sort(np.ptp(oriented_coords, axis=0))[::-1]
 
         # Calculate aspect ratios
         aspect_xy = (
@@ -388,34 +441,10 @@ class Solvator:
 
         volumes = {}
         for kind in candidates:
-            dims = _cell_extents(oriented_coords, kind) + 2 * cutoff
-            volumes[kind] = CRYSTAL_TYPES[kind].volume_factor * math.prod(dims)
-
+            dims, _ = _fit_cell(oriented_coords, kind, cutoff)
+            volumes[kind] = math.prod(dims) * BOX_VOLUME_FACTORS[kind]
         recommended = min(volumes, key=volumes.get)
-        min_vol = volumes[recommended]
-        cube_vol = (sorted_extents.max() + 2 * cutoff) ** 3
-
-        # Generate reason with savings percentage
-        savings = (cube_vol - min_vol) / cube_vol * 100 if cube_vol > 0 else 0
-
-        if recommended == "ortho":
-            if shape == "elongated":
-                reason = (
-                    f"Molecule is elongated (aspect ratio {aspect_xz:.1f}:1). "
-                    f"Orthorhombic box saves {savings:.0f}% volume vs cubic."
-                )
-            else:
-                reason = (
-                    f"Orthorhombic fits molecule dimensions best, "
-                    f"saving {savings:.0f}% volume vs cubic."
-                )
-        elif recommended in ("octa", "rhdo"):
-            reason = (
-                f"Molecule is {shape}. {CRYSTAL_TYPES[recommended].name} "
-                f"saves {savings:.0f}% volume vs cubic."
-            )
-        else:
-            reason = f"{CRYSTAL_TYPES[recommended].name} minimizes solvent volume ({savings:.0f}% savings)."
+        reason = f"{CRYSTAL_TYPES[recommended].name} has the smallest sampled volume at {2 * cutoff:g} Å image separation."
 
         return {
             "recommended": recommended,
@@ -433,13 +462,13 @@ class Solvator:
         remove_existing_water=True,
         remove_existing_ions=False,
         orient_coords=True,
-        box_type="cube",
+        box_type="octa",
         orient_method=None,
         box_dims=None,
     ) -> list:
         """Solvate the entity with a water box.
 
-        By default, orient the solute before building the water box.
+        By default, orient the solute and build a truncated octahedron (OCTA).
         With orient_coords=False, move the water box to the solute instead.
 
         The model is modified in place - water chains are added directly to the
@@ -449,10 +478,12 @@ class Solvator:
         Parameters
         ----------
         cutoff : float, optional
-            The distance from the solute to the edge of the box (default: 9.0 Å)
+            Half the minimum solute-image distance (default: 9.0 Å).
+            The solute may extend beyond the primary cell.
         solvcut : float, optional
-            The distance from the solute at which water molecules will be
-            removed (default: 2.10 Å)
+            Exclude new water oxygens within this distance of any solute
+            atom, retained ion or periodic copy (default: 2.10 Å).
+            Retained water oxygens have a minimum exclusion of 2.4 Å.
         remove_existing_water : bool, optional
             If True, remove existing water molecules from the entity (default: True)
         remove_existing_ions : bool, optional
@@ -464,20 +495,21 @@ class Solvator:
             available as box_center.
         box_type : str, optional
             The shape of the water box. Supported types:
-            - 'cube': Cubic box (default)
-            - 'octa': Truncated octahedron (~23% volume savings)
-            - 'rhdo': Rhombic dodecahedron (~29% volume savings)
-            - 'ortho': Orthorhombic (rectangular, optimal for elongated molecules)
+            - 'octa': Truncated octahedron (default)
+            - 'cube': Cubic box
+            - 'rhdo': Rhombic dodecahedron
+            - 'ortho': Orthorhombic box
             - 'tetra': Tetragonal (a=b, c variable)
             - 'hexa': Hexagonal prism
             Use suggest_optimal_crystal() to get recommendations.
         orient_method : str, optional
             The method to orient the coordinates before solvation:
-            - None or 'default': Standard orientation (major axis along X)
-            - 'octa': PCA-based orientation for octahedral/rhdo boxes
+            None samples orientations from the solute principal axes.
+            An explicit 'default', 'octa', 'ortho' or 'hexa' uses that
+            alignment without searching. Ignored if orient_coords=False.
         box_dims : tuple, optional
-            For orthorhombic/tetragonal boxes, specify (a, b, c) dimensions.
-            If None, dimensions are calculated from molecule extents + cutoff.
+            Fixed (a, b, c) lengths in Å, checked against the requested gap.
+            By default, sample orientations and fit lengths to the solute.
 
         Returns
         -------
@@ -505,25 +537,12 @@ class Solvator:
                 f"{[k for k, v in CRYSTAL_TYPES.items() if v.supports_solvation]}"
             )
 
+        if not np.isfinite(solvcut) or solvcut < 0:
+            raise ValueError("solvcut must be finite and nonnegative")
         self.cutoff = cutoff
         self.solvcut = solvcut
         self.box_type = box_type
         self.orient_method = orient_method
-
-        # Set default orientation method based on box type
-        # Each crystal type benefits from a specific orientation strategy
-        if self.orient_method is None:
-            if self.box_type in ("octa", "rhdo", "cube"):
-                # PCA minimizes bounding box for isotropic geometries
-                self.orient_method = "octa"
-            elif self.box_type in ("ortho", "tetra"):
-                # Sort axes by extent: largest→X, medium→Y, smallest→Z
-                self.orient_method = "ortho"
-            elif self.box_type == "hexa":
-                # Hexagonal: put flattest dimension on Z (prism height)
-                self.orient_method = "hexa"
-            else:
-                self.orient_method = "default"
 
         # Initialize solvation info storage
         if not hasattr(self.model, "_solvation_info"):
@@ -547,61 +566,41 @@ class Solvator:
 
         if len(self.model.chains) == 0:
             raise ValueError("No chains in model to solvate")
-        if orient_coords:
-            coorman = CoordManipulator()
-            coorman.load_entity(self.model)
-            apply_parent = self.model.parent is not None
-
-            if self.orient_method == "octa":
-                coorman.orient_coords_octa(apply_to_parent=apply_parent)
-                warnings.warn("Using PCA orientation for solvation.", UserWarning)
-            elif self.orient_method == "ortho":
-                coorman.orient_coords_ortho(apply_to_parent=apply_parent)
-                warnings.warn(
-                    "Using orthorhombic orientation for solvation.", UserWarning
-                )
-            elif self.orient_method == "hexa":
-                coorman.orient_coords_hexa(apply_to_parent=apply_parent)
-                warnings.warn("Using hexagonal orientation for solvation.", UserWarning)
-            else:
-                coorman.orient_coords(apply_to_parent=apply_parent)
-                warnings.warn("Using default orientation for solvation.", UserWarning)
-
-            warnings.warn(
-                "Orienting coordinates before solvation. This may change the "
-                "atom coordinates of the entity in the structure.",
-                UserWarning,
-            )
-        self.coords = self._extract_coords(self.model, non_solvent_only=True)
-        self.box_center = (
-            np.zeros(3)
-            if orient_coords
-            else (self.coords.min(axis=0) + self.coords.max(axis=0)) / 2
-        )
-
-        def extents_in_cell(coords):
-            # PCA coordinates are already in the SDF frame until the final rotation.
-            if not orient_coords and box_type in _TO_CHARMM:
-                coords = (coords - self.box_center) @ _TO_CHARMM[box_type].T
-            return _cell_extents(coords, box_type)
-
-        min_box_dim = extents_in_cell(self._extract_coords(self.model))
-        if box_dims is not None and box_type in ("ortho", "tetra", "hexa"):
-            self.box_dims = tuple(box_dims)
+        if orient_coords and orient_method is None:
+            self.coords, center, axes = self._solute_pca()
         else:
-            self.box_dims = tuple(extents_in_cell(self.coords) + 2 * cutoff)
+            if orient_coords:
+                coorman = CoordManipulator()
+                coorman.load_entity(self.model)
+                orient = {
+                    "octa": coorman.orient_coords_octa,
+                    "ortho": coorman.orient_coords_ortho,
+                    "hexa": coorman.orient_coords_hexa,
+                }.get(orient_method, coorman.orient_coords)
+                orient(apply_to_parent=self.model.parent is not None)
+            self.coords = self._extract_coords(self.model, non_solvent_only=True)
+
+        self.box_dims, rotation = _fit_cell(
+            self.coords,
+            box_type,
+            cutoff,
+            orient=orient_coords,
+            search=orient_method is None,
+            dimensions=box_dims,
+        )
         self.box_dim = max(self.box_dims)
-        if np.any(self.box_dims < min_box_dim):
-            raise ValueError(
-                f"Calculated box dimensions {self.box_dims}Å are smaller than existing "
-                f"solvent molecule extents {min_box_dim}Å. Increase cutoff or provide "
-                "larger box_dims for orthorhombic/tetragonal boxes."
-            )
-        if orient_coords and self.box_type in _TO_CHARMM:
-            rotation = _TO_CHARMM[self.box_type]
-            target = self.model.parent if apply_parent else self.model
-            target.transform(rotation, np.zeros(3))
-            self.coords = self.coords @ rotation
+        if orient_coords:
+            # Fit only the solute, then move all retained sites with it.
+            if orient_method is None:
+                rotation = axes @ rotation
+                translation = -center @ rotation
+            else:
+                translation = np.zeros(3)
+            self.model.transform(rotation, translation)
+            self.coords = self._extract_coords(self.model, non_solvent_only=True)
+            self.box_center = np.zeros(3)
+        else:
+            self.box_center = (self.coords.min(axis=0) + self.coords.max(axis=0)) / 2
         return self._solvate_model()
 
     def _extract_coords(self, entity, non_solvent_only: bool = False) -> np.ndarray:
@@ -979,7 +978,7 @@ class Solvator:
         return np.concatenate((core, sites[chosen]))
 
     def get_expelled_water_box_coords(self) -> np.ndarray:
-        """Exclude waters near the solute and its periodic copies."""
+        """Exclude new waters near the solute, retained sites and their periodic copies."""
         if self.box_type not in ("cube", "octa", "rhdo", "ortho", "tetra", "hexa"):
             raise ValueError(f"Unsupported box type: {self.box_type}")
 
@@ -993,9 +992,27 @@ class Solvator:
         lattice = np.diag(self.box_dims) @ _frame(self.box_type)
         inverse = np.linalg.inv(lattice)
         oxygen = (water_box[:, 0] @ inverse) % 1
-        clashes = self._periodic_clashes(
-            oxygen, self.coords, lattice, inverse, self.solvcut
-        )
+        ions, retained = [], []
+        for chain in self.model:
+            if chain.chain_type == "Ion":
+                ions.extend(atom.coord for atom in chain.get_atoms(include_alt=False))
+            elif chain.chain_type == "Solvent" and chain.source == "crystallographic":
+                retained.extend(
+                    atom.coord
+                    for atom in chain.get_atoms(include_alt=False)
+                    if atom.element == "O"
+                )
+
+        solute = np.vstack((self.coords, ions)) if ions else self.coords
+        clashes = self._periodic_clashes(oxygen, solute, lattice, inverse, self.solvcut)
+        if retained:
+            clashes |= self._periodic_clashes(
+                oxygen,
+                np.asarray(retained),
+                lattice,
+                inverse,
+                max(MIN_OO_DISTANCE, self.solvcut),
+            )
         return water_box[~clashes]
 
     @staticmethod
