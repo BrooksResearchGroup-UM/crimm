@@ -2,6 +2,7 @@
 
 import os
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,6 +12,7 @@ from Bio.PDB.vectors import calc_dihedral
 from conftest import ALL_IDS, EXPECTED
 
 from crimm.Modeller import TopologyGenerator
+from crimm.Modeller.TopoLoader import prm_path_dict
 from crimm.StructEntities.TopoElements import CMap, Dihedral, Improper
 
 POLYMER_TYPES = ("Polypeptide(L)", "Polydeoxyribonucleotide", "Polyribonucleotide")
@@ -18,6 +20,27 @@ POLYMER_TYPES = ("Polypeptide(L)", "Polydeoxyribonucleotide", "Polyribonucleotid
 
 def polymers(model):
     return [chain for chain in model if chain.chain_type in POLYMER_TYPES]
+
+
+def test_write_toppar_preserves_parameter_file(tmp_path):
+    generator = TopologyGenerator()
+    generator.load_residue_definitions("Polypeptide(L)")
+    generator.write_toppar(tmp_path)
+    exported = tmp_path / "toppar" / "protein.prm"
+    assert exported.read_bytes() == Path(prm_path_dict["protein"]).read_bytes()
+
+
+def test_write_toppar_loads_cgenff_dependencies_before_ligand(tmp_path):
+    generator = TopologyGenerator()
+    ligand = "* Ligand\n*\nreturn\n"
+    generator.res_def_dict["cgenff"] = SimpleNamespace()
+    generator.cgenff_loader = SimpleNamespace(toppar_blocks={"LIG": ligand})
+    generator.write_toppar(tmp_path)
+    script = (tmp_path / "load_toppar.str").read_text()
+    for name in ("protein", "nucleic", "carb", "lipid"):
+        assert script.index(f"{name}.prm") < script.index("cgenff.prm")
+    assert script.index("cgenff.prm") < script.index('"toppar/LIG.str"')
+    assert (tmp_path / "toppar" / "LIG.str").read_text() == ligand
 
 
 @pytest.mark.parametrize("pdb_id", ALL_IDS)
