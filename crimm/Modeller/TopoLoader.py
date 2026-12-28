@@ -1274,6 +1274,12 @@ class ResidueTopologySet:
             __key = ResidueDefinition.na_1to3[__key]
         return __key in self.res_defs
 
+    def defines_residue(self, name: str) -> bool:
+        """Whether ``name`` is a residue (not a patch) of this set. Residues and
+        patches share one namespace (``in`` and ``[]``), and a residue named
+        like a patch, e.g. ACE, must not get the patch as its definition (#214)."""
+        return name in self and not isinstance(self[name], PatchDefinition)
+
     def __iter__(self):
         return iter(self.res_defs.values())
 
@@ -1324,6 +1330,10 @@ class CGENFFTopologySet:
 
     def __contains__(self, __key: "str"):
         return __key in self.res_defs
+
+    def defines_residue(self, name: str) -> bool:
+        """Whether ``name`` is a molecule of this set (it has no patches)."""
+        return name in self
 
     def __iter__(self):
         return iter(self.residues)
@@ -1595,7 +1605,7 @@ class TopologyGenerator:
         Return:
             True if the residue is defined, False otherwise"""
 
-        if residue.resname not in self.cur_defs:
+        if not self.cur_defs.defines_residue(residue.resname):
             if not QUIET:
                 warnings.warn(
                     f"Residue {residue.resname} is not defined in the topology file!"
@@ -2189,8 +2199,8 @@ class TopologyGenerator:
         """Patch the residue with the patch definition"""
         if residue.topo_definition is None:
             raise ValueError(
-                f"Cannot patch the first residue {residue.resname} "
-                "because it is undefined (no topology definition exists)!"
+                f"Cannot patch residue {residue.resname} {residue.id[1]} with "
+                f"{patch} because it is undefined (no topology definition exists)!"
             )
         res_def = residue.topo_definition
         patched_def_name = self._patched_definition_cache_key(res_def, patch, patch_loc)
@@ -2208,19 +2218,23 @@ class TopologyGenerator:
         for res_def_container in self.res_def_dict.values():
             if residue.resname in res_def_container:
                 break
-        if patched_def_name in res_def_container.patched_defs:
+        is_new = patched_def_name not in res_def_container.patched_defs
+        if not is_new:
             # if the patched residue definition already exists, use it
             patched_res_def = res_def_container.patched_defs[patched_def_name]
         else:
-            # otherwise, create a new patched residue definition and store it
+            # otherwise, create a new patched residue definition
             patcher = ResiduePatcher()
             patch_def = res_def_container[patch]
             patched_res_def = patcher.patch_residue_definition(
                 res_def, patch_def, patch_loc=patch_loc
             )
-            res_def_container.patched_defs[patched_def_name] = patched_res_def
 
         self.apply_topo_def_on_residue(residue, patched_res_def, QUIET=QUIET)
+        if is_new:
+            # Stored only once applied: every later call fills its ICs (fill_ic),
+            # so a definition that cannot be used would break them all (#214).
+            res_def_container.patched_defs[patched_def_name] = patched_res_def
         fixer = ResidueFixer()
         fixer.load_residue(residue)
         fixer.remove_undefined_atoms()
@@ -2550,7 +2564,7 @@ class TopologyGenerator:
                         residue, lonepair_names, QUIET=QUIET
                     )
                 resname = residue.resname
-                if resname in self.cur_defs:
+                if self.cur_defs.defines_residue(resname):
                     res_def = self.cur_defs[resname]
                     if is_polymer:
                         if len(residues) == 1:
