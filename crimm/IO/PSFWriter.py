@@ -13,15 +13,15 @@ Format specification (from CHARMM source io/psfres.F90):
 """
 
 import warnings
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
+from crimm.IO._segids import require_segids
 from crimm.IO._untyped_chains import check_untyped_chains
 from crimm.StructEntities.Atom import Atom
 from crimm.StructEntities.Chain import BaseChain
 from crimm.StructEntities.Model import Model
 from crimm.StructEntities.Residue import Residue
 from crimm.StructEntities.TopoElements import CMap
-from crimm.Utils.StructureUtils import polymer_chain_to_charmm_segid
 
 
 class PSFWriter:
@@ -34,9 +34,9 @@ class PSFWriter:
     xplor : bool, default True
         Use XPLOR format (atom type names instead of indices)
     separate_crystal_segids : bool, default False
-        If True, crystallographic waters/ions get separate segids (CRWT/CION)
-        from generated ones (SOLV/IONS). If False (default), all waters use
-        SOLV and all ions use IONS regardless of source.
+        Deprecated, has no effect: segids are assigned when the topology is
+        generated (crystal waters and ions get S/I plus their chain id,
+        Solvator's get WA1/IA1) and the writer writes them as they are.
     drop_untyped_chains : bool, default False
         A model with a chain that has no topology (e.g. a ligand without CGenFF)
         raises ValueError, since the PSF could not hold its atoms while the CRD
@@ -49,20 +49,15 @@ class PSFWriter:
         Whether extended format is used
     xplor : bool
         Whether XPLOR format is used
-    separate_crystal_segids : bool
-        Whether crystallographic chains get separate segids
+
+    Segids are written as the residues carry them (assigned at topology
+    generation); a residue without one raises ValueError. Writing never changes
+    the model.
 
     Examples
     --------
-    Default behavior - all waters/ions share segids:
-
     >>> writer = PSFWriter()
-    >>> writer.write(model, 'system.psf')  # Waters->SOLV, Ions->IONS
-
-    Separate crystallographic chains:
-
-    >>> writer = PSFWriter(separate_crystal_segids=True)
-    >>> writer.write(model, 'system.psf')  # Crystal waters->CRWT, Generated->SOLV
+    >>> writer.write(model, 'system.psf')
     """
 
     def __init__(
@@ -74,13 +69,20 @@ class PSFWriter:
     ):
         self.extended = extended
         self.xplor = xplor
+        if separate_crystal_segids:
+            warnings.warn(
+                "separate_crystal_segids is deprecated and has no effect: segids "
+                "are assigned when the topology is generated, and the PSF writer "
+                "writes them as they are.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.separate_crystal_segids = separate_crystal_segids
         self.drop_untyped_chains = drop_untyped_chains
         self._atom_map: Dict[Atom, int] = {}
         self._atoms: List[Atom] = []
         self._lonepairs: List[dict] = []  # CHARMM format LP entries
         self._lp_atoms: set = set()  # LP atoms for IMOVE=-1
-        self._segid_map: Dict[Any, str] = {}  # Maps chain to assigned segid
 
     def validate_for_simulation(
         self, model: Union[Model, BaseChain], strict: bool = False
@@ -314,7 +316,6 @@ class PSFWriter:
         self._atoms = []
         self._lonepairs = []
         self._lp_atoms = set()
-        self._segid_map = {}
 
         if not isinstance(model, BaseChain):
             # raises unless drop_untyped_chains; a lone chain is checked below
@@ -349,6 +350,7 @@ class PSFWriter:
 
         # Build atom index map (including lone pairs)
         self._build_atom_index_map(model)
+        require_segids(self._atoms, "PSF")
 
         # Build sections
         sections = []
@@ -374,100 +376,6 @@ class PSFWriter:
 
         # Join sections with blank lines between them (CHARMM format)
         return "\n\n".join(sections) + "\n"
-
-    def _assign_segids(self, model: Union[Model, BaseChain]) -> None:
-        """Assign automatic segment IDs to chains without segids.
-
-        Rules:
-        - Polymer chains: shared CHARMM-safe segid policy based on chain.id
-        - Solvent: SOLV (single segment for all waters)
-        - Ion: IONS (single segment for all ions)
-        - Ligand/Other: LIG{A,B,C,...}
-
-        Parameters
-        ----------
-        model : Model or BaseChain
-            The Model or Chain object
-        """
-        # Track counts for each type to assign letters
-        type_counts = {"PRO": 0, "DNA": 0, "RNA": 0, "LIG": 0}
-        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-
-        chains = [model] if isinstance(model, BaseChain) else model
-        for chain in chains:
-            # Check if chain already has segid set on its residues
-            # Note: segid might be whitespace-only ('    '), which is truthy but empty
-            has_segid = False
-            for residue in chain:
-                segid = getattr(residue, "segid", None)
-                if segid and segid.strip():  # Must have non-whitespace content
-                    has_segid = True
-                    break
-
-            if has_segid:
-                # Use existing segid
-                continue
-
-            # Determine chain type
-            chain_type = getattr(chain, "chain_type", None) or ""
-
-            if (
-                "polypeptide" in chain_type.lower()
-                or "polydeoxyribonucleotide" in chain_type.lower()
-                or "polyribonucleotide" in chain_type.lower()
-            ):
-                segid = polymer_chain_to_charmm_segid(chain)
-                self._segid_map[chain] = segid
-                for residue in chain:
-                    residue.segid = segid
-                continue
-            elif chain_type.lower() == "solvent":
-                # By default, all waters share SOLV segid
-                # If separate_crystal_segids=True, crystallographic waters get CRWT
-                source = getattr(chain, "source", None)
-                if self.separate_crystal_segids and (
-                    source is None or source.lower() != "generated"
-                ):
-                    segid = "CRWT"
-                else:
-                    segid = "SOLV"
-                self._segid_map[chain] = segid
-                for residue in chain:
-                    residue.segid = segid
-                continue
-            elif chain_type.lower() == "ion":
-                # By default, all ions share IONS segid
-                # If separate_crystal_segids=True, crystallographic ions get CION
-                source = getattr(chain, "source", None)
-                if self.separate_crystal_segids and (
-                    source is None or source.lower() != "generated"
-                ):
-                    segid = "CION"
-                else:
-                    segid = "IONS"
-                self._segid_map[chain] = segid
-                for residue in chain:
-                    residue.segid = segid
-                continue
-            else:
-                prefix = "LIG"
-
-            # Get the letter to use
-            letter_idx = type_counts[prefix]
-            if letter_idx < len(letters):
-                letter = letters[letter_idx]
-            else:
-                letter = str(letter_idx)  # Fallback for >26 chains
-
-            type_counts[prefix] += 1
-            segid = f"{prefix}{letter}"
-
-            # Store in map
-            self._segid_map[chain] = segid
-
-            # Also set on all residues of this chain for consistency
-            for residue in chain:
-                residue.segid = segid
 
     def _get_cmaps_from_model(
         self, model: Union[Model, BaseChain]
@@ -583,9 +491,6 @@ class PSFWriter:
         model : Model or BaseChain
             The Model or Chain object to index
         """
-        # First assign automatic segids
-        self._assign_segids(model)
-
         idx = 1
         # Normalize input: if Chain, wrap in list; if Model, iterate directly
         chains = [model] if isinstance(model, BaseChain) else model
@@ -1319,9 +1224,9 @@ def write_psf(
     title : str, default ""
         Title line(s) for the PSF header
     separate_crystal_segids : bool, default False
-        If True, crystallographic waters/ions get separate segids (CRWT/CION)
-        from generated ones (SOLV/IONS). If False (default), all waters use
-        SOLV and all ions use IONS regardless of source.
+        Deprecated, has no effect: segids are assigned when the topology is
+        generated (crystal waters and ions get S/I plus their chain id,
+        Solvator's get WA1/IA1) and the writer writes them as they are.
     drop_untyped_chains : bool, default False
         A chain without topology (e.g. a ligand without CGenFF) raises
         ValueError. If True, such chains are left out of the PSF; pass the same
@@ -1376,9 +1281,9 @@ def get_psf_str(
     title : str, default ""
         Title line(s) for the PSF header
     separate_crystal_segids : bool, default False
-        If True, crystallographic waters/ions get separate segids (CRWT/CION)
-        from generated ones (SOLV/IONS). If False (default), all waters use
-        SOLV and all ions use IONS regardless of source.
+        Deprecated, has no effect: segids are assigned when the topology is
+        generated (crystal waters and ions get S/I plus their chain id,
+        Solvator's get WA1/IA1) and the writer writes them as they are.
     drop_untyped_chains : bool, default False
         A chain without topology (e.g. a ligand without CGenFF) raises
         ValueError. If True, such chains are left out of the PSF; pass the same

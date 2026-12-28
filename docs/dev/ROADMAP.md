@@ -28,7 +28,7 @@ Issue #105 does not exist.
 | Where | Issues |
 | --- | --- |
 | Phase 0: Safety net | #39 golden files, #40 ruff, #41 CI, #42 benchmarks, #107 CHARMM and pyCHARMM (closed 2026-10-28), #109 to #111 ruff follow-ups (ignored rules, repo-wide format, pre-commit). #40 to #42 closed when PR #108 merged (2026-10-26); #111 and the format half of #110 merged with PR #117 (2026-10-30); #109 and #110 closed by PR #126 (2026-11-02). **Phase 0 done 2026-11-02, milestone closed.** |
-| Phase 1: Bugs | #43, #44 (Stan), #45 to #49 (found by tests), #50 to #56, #57 (closed by PR #108, 2026-10-26), #59 (hotfix, needed by a downstream project), #58 (optional imports, 1.5), #112 (disulfide dihedrals, found by the pyCHARMM tests), #120 (PSF term order, found by the golden-file tests), #124 (blank segment IDs in a CRD written before the PSF). **2026-12-03: #43 to #45, #47 to #49, #51 to #56 and #120 merged; open: #50, #112, #124, and the bugs found while fixing them (#161 to #165, #167, #178, #182, #183).** |
+| Phase 1: Bugs | #43, #44 (Stan), #45 to #49 (found by tests), #50 to #56, #57 (closed by PR #108, 2026-10-26), #59 (hotfix, needed by a downstream project), #58 (optional imports, 1.5), #112 (disulfide dihedrals, found by the pyCHARMM tests), #120 (PSF term order, found by the golden-file tests), #124 (blank segment IDs in a CRD written before the PSF). **2026-12-03: #43 to #45, #47 to #49, #51 to #56 and #120 merged; open: #50, #112, and the bugs found while fixing them (#161 to #165, #167, #178, #182, #183).** |
 | Phase 2: TODOs | #60 to #70 (planned here; each one's phase is decided when it starts), #87 (topology TODOs 16 to 21, resolved in Phase 4) |
 | Features, no milestone | #71 to #76 (TODOs 22 to 27) |
 | Phase 3: Refactor | #77 to #85, #127 (wider ruff rule set, moved from #110) |
@@ -146,7 +146,7 @@ and the marker is not removed.
 | #55 Version strings | `pyproject.toml` 2026.2, `docs/conf.py` 2026.1a, tag 2026.2.1, no `crimm.__version__`. | Single source (see Phase 4); in the meantime align them. **Done: merged 2026-12-03 (PR #159): aligned at 2026.2.1, `crimm.__version__` added; single sourcing stays in Phase 4.** | S |
 | #56 `crimm/Data/residues.xml` | Tracked, not packaged, not referenced. | Delete, or package and use it. **Done: deleted, merged 2026-12-03 (PR #160).** | S |
 | #57 `pyflakes` findings | Unused imports and variables in `Solvator.py`, `StructureUtils.py`, `PropKaAdaptors.py`, `RDKitConverter.py`, `charmm_struct_prep.py`. | Remove. **Done: 2026-10-12, and in `Solvator.py` 2026-10-14 (`2b019d3`, Stan agreed). PR #108 closes it.** The unused variables left in `LoopBuilder.py` belong to #50. | S |
-| #124 `IO/CRDWriter.py`, `IO/CRDParser.py` | A CRD written before a PSF has blank segment IDs, because `PSFWriter` assigns them to the model in place. CHARMM reads such a file, but `CRDParser` splits on whitespace and fails. Found by PR #123. No xfail test yet. | Parse the fixed columns; give the CRD writer the PSF's segment ID policy without changing the model. Then drop the PSF call in `tests/test_golden.py::normalized_crd`. | S |
+| #124 `IO/CRDWriter.py`, `IO/CRDParser.py` | **Fixed (#124).** A CRD written before a PSF had blank segment IDs, because `PSFWriter` assigned them to the model in place, and `CRDParser` split lines on whitespace. Segids now come from topology generation only; both writers raise on a blank one, and `CRDParser` reads fixed columns. | `test_psf_crd.py::test_crd_parser_reads_blank_segids` | S |
 | #59 `Adaptors/RDKitConverter.py` (`RDKitHetConverter`, `heterogen_to_rdkit`) | Raises `TypeError` for a plain `Residue`, and `heterogen_to_rdkit` reads `pdbx_description`, which a residue read from a CRD file lacks. **Done 2026-10-30, PR #121**; a downstream project needs it (see the handoff). Issue #59. | Add a test with a plain `Residue` read from a CRD file; review the removed `TypeError`; then merge. | S |
 
 ### 1.5 Make rdkit and nglview optional at import time (#58)
@@ -350,7 +350,7 @@ system is reported before it leaves crimm, not discovered by the program that re
 
 Problems already found that such a check or object would have caught or prevented `[inferred]`:
 
-- #124: a CRD written before a PSF has blank segment IDs, because segment IDs are assigned as a
+- #124 (fixed): a CRD written before a PSF had blank segment IDs, because segment IDs were assigned as a
   side effect of writing the PSF.
 - #46 (fixed): a ligand without topology was written to the CRD but left out of the PSF.
 - #47 and G5 in the handoff: atoms without a `topo_definition`, after which a chain's
