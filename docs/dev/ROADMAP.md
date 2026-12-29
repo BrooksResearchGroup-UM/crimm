@@ -82,29 +82,19 @@ tests". The `pycharmm` tests exist (`tests/test_pycharmm.py`, 2026-10-14). How a
 Found while exploring the code. The first two are confirmed by running the code; the rest
 are from reading it and from `pyflakes`.
 
-### 1.1 Solvation can mirror the structure (Stan) — highest priority (#43)
+### 1.1 Solvation preserves chirality (#43)
 
 **Fixed: merged 2026-12-03 (PR #168), with the release note as a `changelog.d/` fragment.**
 
-`CoordManipulator.orient_coords_octa` (`crimm/Modeller/CoordManipulator.py`) rotates with the
-raw PCA axes from `np.linalg.svd` and never checks the determinant. When the determinant is
--1 the "rotation" is a reflection, so every chiral centre is inverted and L-amino acids
-become D. `orient_coords_ortho` and `orient_coords_hexa` have the check; `octa` does not.
+Before #168, `CoordManipulator.orient_coords_octa` could use a left-handed set of
+principal axes. It reflected 51 of 100 synthetic structures and inverted the chiral
+centres of 1UBQ during default solvation. The fix flips one axis when the determinant
+is negative. Check the chirality of systems prepared with affected versions using
+cube, octa or rhdo boxes.
 
-This is the **default path**: `Solvator.solvate()` defaults to `box_type='cube'` and
-`orient_coords=True`, and cube, octa and rhdo boxes all select the `octa` orientation.
-
-Evidence: on 100 random synthetic coordinate sets, `orient_coords_octa` flipped handedness
-in 51; `ortho`, `hexa` and the original `orient_coords` flipped none. It is also confirmed end
-to end: `Solvator(model).solvate()` with default arguments on 1UBQ returns the mirror image,
-with every residue's N, C, CB arrangement around CA inverted
-(`tests/test_solvator.py::test_solvation_preserves_chirality`).
-
-- Fix: add the determinant check (flip one axis when `det < 0`).
-- Test: signed volume of a chiral centre is unchanged by every orientation method.
-- Follow-up: say in the release notes that structures solvated with cube, octa or rhdo
-  boxes by affected versions may be mirror images, and how to check.
-- Size: S for the fix, plus the release note.
+`Solvator.solvate()` defaults to `box_type='cube'` and `orient_coords=True`.
+`tests/test_solvator.py::test_solvation_preserves_chirality` checks the handedness
+of N, C and CB around each chiral CA in 1UBQ for all six shapes.
 
 ### 1.2 PCA orientation stores a transform that does not match what it applied (Stan) (#44)
 

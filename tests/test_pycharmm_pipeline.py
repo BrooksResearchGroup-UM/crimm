@@ -157,10 +157,10 @@ def pipeline(cgenff_path, tmp_path_factory):
         crystal.define_cubic(box)
         crystal.build(box / 2)
         for segid in solute_segids:
-            image.setup_segment(0.0, 0.0, 0.0, segid)
-        image.setup_residue(0.0, 0.0, 0.0, "TIP3")
+            image.setup_segment(*solvator.box_center, segid)
+        image.setup_residue(*solvator.box_center, "TIP3")
         for ion in {res.resname for chain in model.ion for res in chain}:
-            image.setup_residue(0.0, 0.0, 0.0, ion)
+            image.setup_residue(*solvator.box_center, ion)
         cutnb = min(box / 2, 12.0)
         script = nonbonded(
             pycharmm,

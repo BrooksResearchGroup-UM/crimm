@@ -1,8 +1,7 @@
 import warnings
-from typing import List, Tuple
+from typing import Tuple
 
 import numpy as np
-from Bio.PDB.Atom import Atom
 from numpy.linalg import norm
 from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.distance import cdist, pdist, squareform
@@ -13,7 +12,6 @@ class CoordManipulator:
     def __init__(self) -> None:
         self.entity = None
         self.include_alt = None
-        self._atoms = None
         self.coords = None
         # coordinates as loaded, and the farthest pair found in them; both
         # computed lazily by the `end_i`, `end_j` and `dist_matrix` properties
@@ -26,12 +24,14 @@ class CoordManipulator:
     def load_entity(self, entity, include_alt=False) -> None:
         """Load a structure entity to find translation and rotation operations to
         orient the structure such that the major axis is along the x-axis, and the
-        farthest point from the major axis is along the y-axis."""
+        farthest point from the major axis is along the y-axis.
+
+        By default only the selected locations determine the orientation.
+        Set include_alt=True to fit all locations. All locations move together.
+        """
         self.entity = entity
         self.include_alt = include_alt
-        self._atoms, self.coords = self._extract_atoms_and_coords(
-            self.entity, include_alt=self.include_alt
-        )
+        self.coords = self._extract_coords()
         # The farthest atom pair is found only when first needed (#52).
         # Orientation replaces self.coords with a rigidly moved copy, so keep the
         # loaded array: the pair is defined on it.
@@ -42,15 +42,9 @@ class CoordManipulator:
         # a transform found for a previously loaded entity does not apply here
         self.op_mat = None
 
-    def _extract_atoms_and_coords(
-        self, entity, include_alt
-    ) -> Tuple[List[Atom], np.array]:
-        coords = []
-        atoms = []
-        for atom in entity.get_atoms(include_alt=include_alt):
-            coords.append(atom.coord)
-            atoms.append(atom)
-        return atoms, np.asarray(coords)
+    def _extract_coords(self) -> np.ndarray:
+        atoms = self.entity.get_atoms(include_alt=self.include_alt)
+        return np.asarray([atom.coord for atom in atoms])
 
     @property
     def end_i(self):
@@ -252,38 +246,23 @@ class CoordManipulator:
         return new_coords
 
     def apply_entity(self, other_entity) -> None:
-        """Apply the same transfermation to another structure entity."""
-        atoms, coords = self._extract_atoms_and_coords(other_entity, self.include_alt)
-        new_coords = self.apply_coords(coords)
-        for i, atom in enumerate(atoms):
-            atom.coord = new_coords[i]
-
-    def _apply_to_loaded_entity(self) -> None:
-        self.coords = self.apply_coords(self.coords)
-        for i, atom in enumerate(self._atoms):
-            atom.coord = self.coords[i]
+        """Apply the same transformation to every alternate location."""
+        atoms = list(other_entity.get_atoms(include_alt=True))
+        coords = self.apply_coords([atom.coord for atom in atoms])
+        for atom, coord in zip(atoms, coords):
+            atom.coord = coord
 
     def _apply_orientation(self, op_mat, apply_to_parent) -> None:
-        """Store op_mat and apply it, once, to the loaded entity or its parent.
-
-        If apply_to_parent and a parent exists, the transform is applied to
-        every atom of the parent only. The loaded entity's atoms are the
-        parent's atoms (shared objects), so they move with it and must not be
-        transformed a second time; the cached atoms and coordinates of the
-        loaded entity are then read back from them.
-        """
+        """Move the target once, then refresh the coordinates used for fitting."""
         self.op_mat = op_mat
-        if not apply_to_parent:
-            self._apply_to_loaded_entity()
-        elif self.entity.parent is not None:
-            self.apply_entity(self.entity.parent)
-            # update the coordinates and atoms
-            self._atoms, self.coords = self._extract_atoms_and_coords(
-                self.entity, self.include_alt
-            )
-        else:
-            self._apply_to_loaded_entity()
-            warnings.warn("No parent structure entity exists!")
+        target = self.entity
+        if apply_to_parent:
+            if self.entity.parent is None:
+                warnings.warn("No parent structure entity exists!")
+            else:
+                target = self.entity.parent
+        self.apply_entity(target)
+        self.coords = self._extract_coords()
 
     def orient_coords(self, apply_to_parent=False) -> None:
         """Apply translation and rotation operations to orient the structure

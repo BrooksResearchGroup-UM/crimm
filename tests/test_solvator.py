@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from scipy.linalg import sqrtm
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
 
 from crimm.Modeller.CrystalSDF import (
     sdf_hexagonal,
@@ -13,11 +14,20 @@ from crimm.Modeller.CrystalSDF import (
     sdf_truncated_octahedron,
     sdf_truncated_octahedron_batch,
 )
-from crimm.Modeller.Solvator import CRYSTAL_TYPES, Solvator
+from crimm.Modeller.Solvator import (
+    _TO_CHARMM,
+    CRYSTAL_TYPES,
+    Solvator,
+    _fit_cell,
+    _image_batches,
+    _image_clash,
+    _rotations,
+)
 from crimm.StructEntities.Model import Model
 
 CUTOFF = 6.0
 SOLVCUT = 2.10
+SHAPES = ("cube", "ortho", "tetra", "hexa", "octa", "rhdo")
 BULK_WATER_DENSITY = 0.0334  # molecules per cubic angstrom at 298 K
 
 
@@ -53,8 +63,13 @@ def solvated_cube(prepared_model):
 
 def test_cube_box_dimensions(solvated_cube):
     model, solvator, _ = solvated_cube
-    extent = np.ptp(heavy_coords(solute_chains(model)), axis=0)
-    assert solvator.box_dim >= extent.max() + 2 * CUTOFF - 1e-3
+    tree = cKDTree(solvator.coords)
+    shifts = np.array([v for v in product((-1, 0, 1), repeat=3) if v > (0, 0, 0)])
+    gap = min(
+        tree.query(solvator.coords + shift)[0].min()
+        for shift in shifts * solvator.box_dim
+    )
+    assert gap == pytest.approx(2 * CUTOFF, abs=1e-5)
     info = model._solvation_info
     assert info["box_type"] == "cube"
     assert info["charmm_name"] == "CUBI"
@@ -80,9 +95,12 @@ def test_waters_fill_the_box_at_bulk_density(solvated_cube):
     )
     half = solvator.box_dim / 2
     assert np.abs(oxygens).max() <= half + 1e-3
-    # the solute displaces some water, so the box-wide density is a little below bulk
-    density = n_water / solvator.box_dim**3
-    assert 0.85 * BULK_WATER_DENSITY < density < BULK_WATER_DENSITY
+    # Account for the volume displaced by the periodic protein.
+    length = solvator.box_dim
+    pure = solvator.create_water_box_coords()[:, 0]
+    assert len(pure) / length**3 == pytest.approx(BULK_WATER_DENSITY, rel=0.03)
+    tree = cKDTree(solvator.coords % length, boxsize=length)
+    assert n_water == np.count_nonzero(tree.query(pure)[0] >= SOLVCUT)
 
 
 def test_no_water_overlaps_the_solute(solvated_cube):
@@ -101,7 +119,10 @@ def test_solute_is_centred_and_rigid(prepared_model):
     model = prepared_model("1ubq")
     protein = model.protein[0]
     before = np.array([atom.coord for atom in protein.get_atoms()], dtype=float)
-    Solvator(model).solvate(cutoff=CUTOFF)
+    solvator = Solvator(model)
+    solvator.solvate()
+    assert model._solvation_info["charmm_name"] == "CUBI"
+    np.testing.assert_allclose(solvator.coords.mean(axis=0), 0, atol=1e-4)
     after = np.array([atom.coord for atom in protein.get_atoms()], dtype=float)
     # internal geometry is unchanged
     sample = slice(0, 300, 3)
@@ -111,14 +132,48 @@ def test_solute_is_centred_and_rigid(prepared_model):
     assert np.abs(after.mean(axis=0)).max() < 3.0
 
 
-def test_solvation_preserves_chirality(prepared_model):
+@pytest.mark.parametrize("kind", SHAPES)
+@pytest.mark.parametrize(
+    "orientation",
+    [
+        pytest.param({}, id="auto"),
+        pytest.param({"orient_method": "default"}, id="default"),
+        pytest.param({"orient_method": "octa"}, id="octa"),
+        pytest.param({"orient_coords": False}, id="fixed"),
+    ],
+)
+def test_solvation_preserves_chirality(prepared_model, kind, orientation):
     model = prepared_model("1ubq")
     protein = model.protein[0]
     before = chirality_signs(protein)
-    Solvator(model).solvate(cutoff=CUTOFF, box_type="cube")
+    Solvator(model).solvate(cutoff=CUTOFF, box_type=kind, **orientation)
     after = chirality_signs(protein)
     assert len(before) > 60
-    assert (after == before).all()
+    np.testing.assert_array_equal(after, before)
+    assert (after > 0).all()
+
+
+def test_cell_rotations_preserve_handedness():
+    matrices = list(_TO_CHARMM.values())
+    for kind in SHAPES:
+        matrices.extend(_rotations(kind, True))
+    np.testing.assert_allclose(np.linalg.det(matrices), 1.0, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("method", [None, "default", "octa"])
+def test_solvation_moves_all_alternate_locations(organized_model, method):
+    model = organized_model("1ejg")
+    atoms = list(model.protein[0].get_atoms(include_alt=True))
+    alternates = [a for a in atoms if a.altloc != " "]
+    anchors = [a for a in atoms if a.altloc == " "][:5]
+
+    def distances():
+        return cdist([a.coord for a in alternates], [a.coord for a in anchors])
+
+    before = distances()
+    Solvator(model).solvate(orient_method=method)
+    # CoordManipulator rounds each coordinate to four decimal places.
+    np.testing.assert_allclose(distances(), before, atol=2e-4)
 
 
 def test_existing_waters_removed_by_default(prepared_model):
@@ -145,7 +200,7 @@ def test_no_orientation_keeps_coordinates(prepared_model):
     )
 
 
-def test_fixed_orientation_rhdo_padding(organized_model, monkeypatch):
+def test_fixed_orientation_rhdo_image_gap(organized_model, monkeypatch):
     model = organized_model("1crn")
     atoms = model.get_atoms()
     tip = np.array([40.0, 100.0, 40.0])
@@ -155,31 +210,8 @@ def test_fixed_orientation_rhdo_padding(organized_model, monkeypatch):
     monkeypatch.setattr(solvator, "_solvate_model", lambda: None)
     solvator.solvate(box_type="rhdo", orient_coords=False, cutoff=9)
     normal = sqrtm([[1, 0.5, 0], [0.5, 1, 0.5], [0, 0.5, 1]])[1]
-    assert solvator.box_dim / 2 - tip @ normal == pytest.approx(9)
-
-
-@pytest.mark.parametrize(
-    "kind,projection",
-    [
-        ("octa", 27 / np.sqrt(3)),
-        ("rhdo", 19 / np.sqrt(2)),
-        ("hexa", 5 + 4.5 * np.sqrt(3)),
-    ],
-)
-def test_oriented_face_padding(organized_model, kind, projection):
-    # The rotated cuboid has distinct PCA axes and corners near the slanted faces.
-    model = organized_model("1crn")
-    corners = np.array(list(product((-10, 10), (-9, 9), (-8, 8))))
-    for i, atom in enumerate(model.get_atoms()):
-        atom.coord = corners[i] if i < 8 else np.zeros(3)
-    model.transform(np.array([[0.8, -0.6, 0], [0.6, 0.8, 0], [0, 0, 1]]), np.zeros(3))
-    solvator = Solvator(model)
-    estimate = solvator.suggest_optimal_crystal(cutoff=2, candidates=["cube", kind])
-    solvator.solvate(box_type=kind, cutoff=2)
-    assert solvator.box_dims[0] / 2 - projection == pytest.approx(2)
-    assert estimate["volumes"][kind] == pytest.approx(
-        solvator._calculate_solvent_volume()
-    )
+    image = solvator.coords + solvator.box_dim * normal
+    assert cKDTree(solvator.coords).query(image)[0].min() >= 18 - 1e-6
 
 
 def test_all_models_use_same_orientation(load_structure):
@@ -313,7 +345,7 @@ def test_water_excludes_periodic_solute(monkeypatch):
     np.testing.assert_array_equal(solvator.get_expelled_water_box_coords(), waters[1:])
 
 
-@pytest.mark.parametrize("kind", ["cube", "ortho", "tetra", "hexa", "octa", "rhdo"])
+@pytest.mark.parametrize("kind", SHAPES)
 def test_periodic_water_box(kind):
     # A water box needs no protein or topology.
     solvator = Solvator(Model(1))
@@ -339,3 +371,79 @@ def test_periodic_water_box(kind):
             shift = image @ lattice
             assert np.max(np.abs(oxygen @ shift)) <= shift @ shift / 2 + 1e-6
             assert tree.query(oxygen + shift)[0].min() >= 2.4 - 1e-6
+
+
+def test_long_diagonal_solute_keeps_the_closest_image_across_batches():
+    # Only the two endpoints coincide across images of this 2 Å trial cell.
+    coords = np.arange(17)[:, None] * [4.125, -4.25, 4.375]
+    lattice = 2 * np.eye(3)
+    batches = list(_image_batches(coords, lattice, 2))
+    assert len(batches) > 1
+    assert max(map(len, batches)) < 1000
+
+    pairs = cKDTree((coords[:, None] - coords).reshape(-1, 3))
+    index, delta = _image_clash(coords, lattice, 2, pairs, cKDTree(coords))
+    np.testing.assert_array_equal(index @ lattice, coords[-1] - coords[0])
+    np.testing.assert_array_equal(delta, np.zeros(3))
+
+
+def test_fixed_lengths_respect_image_gap():
+    coords = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]])
+    with pytest.raises(ValueError, match="periodic solute separation"):
+        _fit_cell(coords, "cube", CUTOFF, dimensions=(20.0,) * 3)
+    dims, _ = _fit_cell(coords, "tetra", CUTOFF, dimensions=(22.0, 22.0, 30.0))
+    assert dims == (22.0, 22.0, 30.0)
+
+
+def test_periodic_exclusion(organized_model, monkeypatch):
+    model = organized_model("3ptb")
+    solvator = Solvator(model)
+    solvator.box_type = "cube"
+    solvator.box_dims = (100.0,) * 3
+    solvator.solvcut = SOLVCUT
+    solvator.coords = np.array([[0.0, 0.0, 249.0]])
+    next(model.ion[0].get_atoms()).coord = np.array([49.0, 0.0, 0.0])
+    model.solvent[0].source = "crystallographic"
+    next(model.solvent[0].get_atoms()).coord = np.array([0.0, 49.0, 0.0])
+
+    # First three clash with images of the ion, retained oxygen and solute.
+    waters = np.zeros((4, 3, 3))
+    waters[:, 0] = [[-49.5, 0, 0], [0, -48.7, 0], [0, 0, -49.5], [0, 0, 0]]
+    monkeypatch.setattr(solvator, "create_water_box_coords", lambda: waters)
+    np.testing.assert_array_equal(solvator.get_expelled_water_box_coords(), waters[3:])
+
+
+@pytest.mark.parametrize("chain", ["ion", "solvent"])
+@pytest.mark.parametrize("partner", ["protein", "solvent"])
+def test_retained_site_near_image(organized_model, monkeypatch, chain, partner):
+    model = organized_model("3ptb")
+    site = next(getattr(model, chain)[0].get_atoms())
+    atom = next(a for a in getattr(model, partner)[0].get_atoms() if a is not site)
+    if partner == "solvent":
+        atom.coord = np.array([0.0, 0.0, -40.0])
+    # Two cells away. Only water pairs have a 2.4 Å minimum.
+    gap = 2.3 if chain == partner == "solvent" else 0.0
+    site.coord = atom.coord + [200.0 + gap, 0.0, 0.0]
+    solvator = Solvator(model)
+    monkeypatch.setattr(
+        solvator, "create_water_box_coords", lambda: np.empty((0, 3, 3))
+    )
+    with pytest.raises(ValueError, match="periodic .*image"):
+        solvator.solvate(
+            box_type="cube",
+            box_dims=(100.0,) * 3,
+            orient_coords=False,
+            remove_existing_water=False,
+        )
+
+
+def test_crystal_recommendation_is_optional(organized_model):
+    model = organized_model("1crn")
+    before = heavy_coords(model.protein)
+    solvator = Solvator(model)
+    result = solvator.suggest_optimal_crystal()
+    volumes = result["volumes"]
+    assert set(volumes) == {"cube", "ortho", "tetra", "hexa", "octa", "rhdo"}
+    assert result["recommended"] == min(volumes, key=volumes.get)
+    assert solvator.box_type is None
+    np.testing.assert_array_equal(heavy_coords(model.protein), before)
