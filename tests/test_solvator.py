@@ -293,20 +293,49 @@ def test_hexagonal_faces():
     )
 
 
-@pytest.mark.parametrize("kind", ["hexa", "octa", "rhdo"])
-def test_water_inside_charmm_cell(kind):
+def test_empty_water_box():
+    solvator = Solvator(Model(1))
+    solvator.box_type = "cube"
+    solvator.box_dim = 0.5
+    solvator.box_dims = (solvator.box_dim,) * 3
+    assert solvator.create_water_box_coords().shape == (0, 3, 3)
+
+
+def test_water_excludes_periodic_solute(monkeypatch):
+    solvator = Solvator(Model(1))
+    solvator.box_type = "cube"
+    solvator.box_dims = (10.0,) * 3
+    solvator.solvcut = SOLVCUT
+    solvator.coords = np.array([[4.5, 0.0, 0.0]])
+    waters = np.zeros((2, 3, 3))
+    waters[0, 0, 0] = -4.5  # 1 Å from the solute across the boundary.
+    monkeypatch.setattr(solvator, "create_water_box_coords", lambda: waters)
+    np.testing.assert_array_equal(solvator.get_expelled_water_box_coords(), waters[1:])
+
+
+@pytest.mark.parametrize("kind", ["cube", "ortho", "tetra", "hexa", "octa", "rhdo"])
+def test_periodic_water_box(kind):
     # A water box needs no protein or topology.
     solvator = Solvator(Model(1))
     solvator.box_type = kind
     solvator.solvcut = SOLVCUT
-    solvator.box_dim = 30.0
+    # At 41 Å the RHDO vertices expose a clash beyond the nearest 26 cells.
+    solvator.box_dim = 41.0 if kind == "rhdo" else 30.0
     solvator.box_dims = (solvator.box_dim,) * 3
     oxygen = solvator.create_water_box_coords()[:, 0]
 
     # Reconstruct CHARMM's symmetric lattice from the cell angles.
     x, y, z = np.cos(np.deg2rad(CRYSTAL_TYPES[kind].angles))
     lattice = solvator.box_dim * sqrtm([[1, z, y], [z, 1, x], [y, x, 1]])
-    for image in product((-1, 0, 1), repeat=3):
+    density = len(oxygen) / np.linalg.det(lattice)
+    assert density == pytest.approx(BULK_WATER_DENSITY, rel=0.03)
+    tree = cKDTree(oxygen)
+    assert not tree.query_pairs(2.4 - 1e-6)
+    images = list(product((-1, 0, 1), repeat=3))
+    if kind == "rhdo":
+        images.append((1, -2, 1))
+    for image in images:
         if image > (0, 0, 0):
             shift = image @ lattice
             assert np.max(np.abs(oxygen @ shift)) <= shift @ shift / 2 + 1e-6
+            assert tree.query(oxygen + shift)[0].min() >= 2.4 - 1e-6
