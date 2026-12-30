@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from Bio.PDB.Polypeptide import PPBuilder
 from Bio.PDB.vectors import calc_dihedral
-from conftest import ALL_IDS, EXPECTED
+from conftest import ALL_IDS, EXPECTED, parse_structure
 
 from crimm.Modeller import TopologyGenerator
 from crimm.StructEntities.TopoElements import CMap, Dihedral, Improper
@@ -577,3 +577,48 @@ def test_disulfide_dihedrals_match_the_disu_patch(shared_prepared, pdb_id):
     n_bonds = len(model.connect_atoms["disulf"])
     disu = model.topology.disulfide_topology.dihedrals
     assert len(disu) == 7 * n_bonds
+
+
+def _crambin_ending_in(resname):
+    """1CRN chain A with its last residue renamed, atoms C and O only."""
+    chain = parse_structure("1crn").models[0]["A"]
+    last = chain.residues[-1]
+    last.resname = resname
+    for atom in list(last):
+        if atom.name not in ("C", "O"):
+            last.detach_child(atom.id)
+    return chain
+
+
+@pytest.mark.parametrize("resname", ["ACE", "CT3"])
+def test_residue_named_like_a_patch_is_undefined(resname):
+    """#214: a residue is not given a patch of the same name as its definition;
+    undefined, it cannot take the C-terminal patch."""
+    generator = TopologyGenerator()
+    chain = _crambin_ending_in(resname)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match=f"patch residue {resname} 46 with CT3"):
+            generator.generate(chain, first_patch="ACE", last_patch="CT3")
+    assert chain.residues[-1].topo_definition is None
+
+
+@pytest.mark.parametrize("resname", ["ACE", "CT3"])
+def test_generator_works_after_a_residue_named_like_a_patch(resname):
+    """#214: the generator stayed broken for every later structure."""
+    generator = TopologyGenerator()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            generator.generate(
+                _crambin_ending_in(resname), first_patch="ACE", last_patch="CT3"
+            )
+        except ValueError:
+            pass  # whether this chain can be generated is not the point
+        chain = parse_structure("1crn").models[0]["A"]
+        generator.generate(chain, first_patch="ACE", last_patch="CT3", QUIET=True)
+    assert chain.undefined_res == []
+    assert not any(
+        "__" in key and key.startswith(resname)
+        for key in generator.res_def_dict["protein"].patched_defs
+    )
