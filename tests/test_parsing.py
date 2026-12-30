@@ -1,8 +1,12 @@
 """mmCIF parsing and the basic entity hierarchy."""
 
+import io
+
 import numpy as np
 import pytest
-from conftest import ALL_IDS, EXPECTED
+from conftest import ALL_IDS, DATA_DIR, EXPECTED, parse_structure
+
+from crimm.IO import MMCIFParser
 
 
 @pytest.mark.parametrize("pdb_id", ALL_IDS)
@@ -181,3 +185,36 @@ def test_alternate_locations(load_structure):
     assert sorted(disordered[0].child_dict) == ["A", "B"]
     # the first altloc is the one selected by default
     assert disordered[0].altloc == "A"
+
+
+UNOBSERVED_IN_B = """
+loop_
+_pdbx_unobs_or_zero_occ_residues.id
+_pdbx_unobs_or_zero_occ_residues.PDB_model_num
+_pdbx_unobs_or_zero_occ_residues.polymer_flag
+_pdbx_unobs_or_zero_occ_residues.occupancy_flag
+_pdbx_unobs_or_zero_occ_residues.auth_asym_id
+_pdbx_unobs_or_zero_occ_residues.auth_comp_id
+_pdbx_unobs_or_zero_occ_residues.auth_seq_id
+_pdbx_unobs_or_zero_occ_residues.PDB_ins_code
+_pdbx_unobs_or_zero_occ_residues.label_asym_id
+_pdbx_unobs_or_zero_occ_residues.label_comp_id
+_pdbx_unobs_or_zero_occ_residues.label_seq_id
+1 1 Y 1 B DG 24 ? B DG 12
+"""
+
+
+def test_each_chain_of_an_entity_has_its_own_author_chain_id():
+    """#224: 1BNA has two copies of one strand, chains A and B by either naming."""
+    model = parse_structure("1bna", use_bio_assembly=False, include_solvent=False)
+    chains = {chain.id: chain.author_chain_id for chain in model.models[0]}
+    assert chains == {"A": "A", "B": "B"}
+
+
+def test_each_chain_of_an_entity_has_its_own_missing_residues():
+    """#224: the reported missing residues of chain B are not chain A's."""
+    text = (DATA_DIR / "1bna.cif").read_text() + UNOBSERVED_IN_B
+    parser = MMCIFParser(QUIET=True, use_bio_assembly=False, include_solvent=False)
+    model = parser.get_structure(io.StringIO(text)).models[0]
+    assert model["A"].reported_missing_res == []
+    assert model["B"].reported_missing_res == [(12, "DG")]
