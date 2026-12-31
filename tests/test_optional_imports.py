@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-OPTIONAL = ("rdkit", "nglview", "ipywidgets", "py3Dmol")
+OPTIONAL = ("rdkit", "nglview", "ipywidgets", "py3Dmol", "crimm_core")
 TESTS_DIR = Path(__file__).parent
 
 BLOCKER = """

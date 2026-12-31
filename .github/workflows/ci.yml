@@ -96,7 +96,7 @@ jobs:
           pip install dist/*.whl pytest
       - name: No optional package is installed
         run: |
-          python -c "import importlib.util as u; found = [m for m in ('rdkit', 'nglview', 'ipywidgets', 'py3Dmol') if u.find_spec(m)]; assert not found, found"
+          python -c "import importlib.util as u; found = [m for m in ('rdkit', 'nglview', 'ipywidgets', 'py3Dmol', 'crimm_core') if u.find_spec(m)]; assert not found, found"
       # Run from outside the checkout, so the installed wheel is imported, not ./crimm.
       - name: Import crimm from the wheel
         working-directory: ${{ runner.temp }}
@@ -105,11 +105,35 @@ jobs:
       - name: Optional-import tests, with the packages really absent
         run: pytest -p no:cacheprovider -q tests/test_optional_imports.py
 
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    env:
+      CORE_SHA: 12176f17d46205035839eaeb378420d5a7e71046
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install this revision with the pinned core
+        run: |
+          echo "crimm $(git rev-parse HEAD), crimm-core $CORE_SHA"
+          python -m pip install -e '.[test]' 'gemmi>=0.7' "crimm-core @ git+https://github.com/Truman-Xu/crimm-core.git@$CORE_SHA"
+      - name: Compare readers and the prototype bridge
+        run: python -m pytest -p no:cacheprovider -q -rxs tests/test_compatibility.py tests/core_contracts.py tests/test_optional_imports.py
+
   # One stable name for branch protection: the matrix cells above have many names that
   # change whenever the matrix does.
   all-green:
     if: always()
-    needs: [lint, test, core-install]
+    needs: [lint, test, core-install, compatibility]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job to have succeeded
@@ -117,5 +141,7 @@ jobs:
           echo "lint: ${{ needs.lint.result }}"
           echo "test: ${{ needs.test.result }}"
           echo "core-install: ${{ needs.core-install.result }}"
+          echo "compatibility: ${{ needs.compatibility.result }}"
           [ "${{ needs.lint.result }}" = "success" ] && [ "${{ needs.test.result }}" = "success" ] \
-            && [ "${{ needs.core-install.result }}" = "success" ]
+            && [ "${{ needs.core-install.result }}" = "success" ] \
+            && [ "${{ needs.compatibility.result }}" = "success" ]
