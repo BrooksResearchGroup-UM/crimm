@@ -292,6 +292,42 @@ def test_disu_applies_to_a_definition_without_hg1():
     assert patched["SG"].atom_type == "SM"
 
 
+def test_patched_definitions_are_cached_by_their_whole_history():
+    """From the Macroscope review of #264: ACE then CNEU and NTER then CNEU gave
+    one cache key, the last patch's, though the definitions differ."""
+    from crimm.Modeller.TopoLoader import ResiduePatcher, ResidueTopologySet
+
+    definitions = ResidueTopologySet("protein")
+    keys = []
+    for first in ("ACE", "NTER"):
+        definition = ResiduePatcher().patch_residue_definition(
+            definitions["CYS"], definitions[first], patch_loc="NTER"
+        )
+        definition = ResiduePatcher().patch_residue_definition(
+            definition, definitions["CNEU"], patch_loc="NTER"
+        )
+        keys.append(
+            TopologyGenerator._patched_definition_cache_key(
+                definition, "DISU", "MIDCHAIN"
+            )
+        )
+    assert keys[0] != keys[1]
+
+
+def test_reloaded_disulfides_are_in_the_connect_records(written):
+    """From the Macroscope review of #264: patch_disu_from_model reads
+    connect_dict, which the reload left without the disulfides."""
+    _, psf_path, crd_path = written("1crn")
+    reloaded = reload(psf_path, crd_path)
+    records = reloaded.connect_dict["disulf"]
+    assert sorted(tuple(end["resseq"] for end in record) for record in records) == [
+        (3, 40),
+        (4, 32),
+        (16, 26),
+    ]
+    assert {end["atom_id"] for record in records for end in record} == {"SG"}
+
+
 def test_disulfide_on_a_one_residue_segment_reloads(tmp_path):
     """From the Macroscope review of #264: Cys40 alone in its segment (39 and 41
     removed) carries ACE, CT3 and DISU, three patches to infer."""

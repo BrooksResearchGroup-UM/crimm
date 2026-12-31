@@ -2159,12 +2159,16 @@ class TopologyGenerator:
     @staticmethod
     def _patched_definition_cache_key(res_def, patch, patch_loc):
         key_parts = [res_def.resname]
-        if getattr(res_def, "patch_with", None) is not None:
-            key_parts.append(res_def.patch_with)
-        if getattr(res_def, "patch_loc", None) is not None:
-            key_parts.append(res_def.patch_loc)
-        if getattr(res_def, "disulfide", False) and res_def.patch_with != "DISU":
-            key_parts.append("DISU")
+        history = getattr(res_def, "patch_history", None)
+        if history:
+            # every patch so far, not only the last: ACE -> CNEU and NTER -> CNEU
+            # give different definitions
+            key_parts.extend(f"{name}@{loc}" for name, loc in history)
+        else:
+            if getattr(res_def, "patch_with", None) is not None:
+                key_parts.append(res_def.patch_with)
+            if getattr(res_def, "patch_loc", None) is not None:
+                key_parts.append(res_def.patch_loc)
         key_parts.extend([patch_loc.upper(), patch])
         return "__".join(key_parts)
 
@@ -2586,6 +2590,20 @@ class TopologyGenerator:
         self._disulfide_residues = set()
         if disulfides:
             model.connect_atoms["disulf"] = disulfides
+            # the records too: patch_disu_from_model reads connect_dict
+            model.connect_dict["disulf"] = [
+                tuple(
+                    {
+                        "chain": atom.parent.parent.id,
+                        "resname": atom.parent.resname,
+                        "resseq": atom.parent.id[1],
+                        "atom_id": atom.name,
+                        "altloc": None,
+                    }
+                    for atom in pair
+                )
+                for pair in disulfides
+            ]
         # Build model topology
         model.topology = ModelTopology(model)
         model.topology_loader = self
@@ -3286,6 +3304,10 @@ class ResiduePatcher:
         self._apply_patch()
         self.res.assign_donor_acceptor()
         self.res.create_atom_lookup_dict()
+        self.res.patch_history = [
+            *getattr(residue_definition, "patch_history", []),
+            (self.patch.resname, patch_loc),
+        ]
         self.res.patch_with = self.patch.resname
         self.res.patch_loc = patch_loc
         return self.res
@@ -3332,6 +3354,10 @@ class ResiduePatcher:
         if self.res.patch_with is None:
             self.res.patch_with = "DISU"
         self.res.disulfide = True
+        self.res.patch_history = [
+            *getattr(res_def, "patch_history", []),
+            ("DISU", "MIDCHAIN"),
+        ]
         # Modify atom types and charges for disulfide bond
         sulfur_def = self.res["SG"]
         sulfur_def.atom_type = "SM"

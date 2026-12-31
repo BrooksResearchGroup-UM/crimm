@@ -99,6 +99,8 @@ class ResidueDefinition:
         self.patch_with = None
         # DISU applied on top of this definition (which may be terminal-patched)
         self.disulfide = False
+        # (patch name, location) of every patch applied, in order
+        self.patch_history = []
 
     def __len__(self):
         """Return the number of atom definitions."""
