@@ -101,13 +101,25 @@ def get_coord_from_improper_ic(i_coord, j_coord, k_coord, phi, t_jkl, r_kl):
     return l_coord
 
 
+def _improper_ics_first(ic_keys, ic_dicts):
+    """Order an atom's ICs so that improper ones come first. An improper IC
+    (NT CA *C O) places the atom against a substituent of the same planar
+    centre; a proper one (N CA C NT 180) assumes a dihedral that ignores the
+    atoms already there, which put the N of a CT3 cap onto the O (#233)."""
+    return sorted(
+        ic_keys, key=lambda key: not (ic_dicts or {}).get(key, {}).get("improper")
+    )
+
+
 def find_build_seq(topo_def, missing_atoms, missing_hydrogens, lookup_dict=None):
     missing_atoms = list(missing_atoms)
     missing_hydrogens = list(missing_hydrogens)
     if lookup_dict is None:
         lookup_dict = topo_def.atom_lookup_dict
     heavy_build_seq = _find_build_seq(
-        OrderedDict({k: lookup_dict[k] for k in missing_atoms}),
+        OrderedDict(
+            {k: _improper_ics_first(lookup_dict[k], topo_def.ic) for k in missing_atoms}
+        ),
         missing_atoms,
         exclude_list=missing_hydrogens,
         topo_name=topo_def.resname,
