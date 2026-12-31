@@ -6,13 +6,14 @@ residue; it belongs to both alternatives. At 25 every atom has a label (A for Le
 B and C for Ile).
 """
 
+import io
 import warnings
 
 import numpy as np
 import pytest
 from conftest import DATA_DIR, parse_structure
 
-from crimm.IO import PDBParser
+from crimm.IO import MMCIFParser, PDBParser
 from crimm.IO.StructureBuilder import StructureBuilder
 from crimm.Modeller import TopologyGenerator
 from crimm.StructEntities.OrganizedModel import OrganizedModel
@@ -179,3 +180,41 @@ def test_connect_record_names_an_alternative_before_sharing(resname):
     ((n_atom, ca_atom),) = model.connect_atoms["covale"]
     alternative = model.child_list[0][22].child_dict[resname]
     assert n_atom.parent is alternative and ca_atom.parent is alternative
+
+
+def _1ejg_with_hetatm_ser22():
+    """1EJG with Ser22 written as HETATM records, as a modified residue is."""
+    lines = (DATA_DIR / "1ejg.cif").read_text().splitlines(keepends=True)
+    changed = [
+        line.replace("ATOM ", "HETATM ", 1)
+        if line.startswith("ATOM ") and " SER A 1 22 " in line
+        else line
+        for line in lines
+    ]
+    assert changed != lines
+    return MMCIFParser(QUIET=True).get_structure(io.StringIO("".join(changed)))
+
+
+def test_modified_and_unmodified_residue_share_a_position():
+    """#215: alternatives under different hetero flags (5L6U H_CME/CYS 244) were
+    kept as two consecutive residues."""
+    chain = _1ejg_with_hetatm_ser22().models[0]["A"]
+    at_22 = [residue for residue in chain if residue.id[1] == 22]
+    assert len(at_22) == 1
+    assert isinstance(at_22[0], DisorderedResidue)
+    assert sorted(at_22[0].child_dict) == ["PRO", "SER"]
+    assert len(chain) == 46
+
+
+@pytest.mark.parametrize("altloc", ["A", "B"])
+def test_hetatm_alternative_resolves_to_one_residue(altloc):
+    """#215: after resolve_altlocs one residue is left at 22 and topology builds."""
+    model = _1ejg_with_hetatm_ser22().models[0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        resolve_altlocs(model, altloc)
+        organized = OrganizedModel(model)
+        TopologyGenerator().generate_model(organized, QUIET=True)
+    chain = organized.protein[0]
+    assert len([r for r in chain if r.id[1] == 22]) == 1
+    assert chain.undefined_res == []

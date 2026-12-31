@@ -838,7 +838,15 @@ def _keep_residue_alternative(wrapper, label):
         # by identity: Entity.__eq__ compares ids, which the alternatives share
         i = next(i for i, r in enumerate(chain.child_list) if r is wrapper)
         chain.child_list[i] = keep
-        chain.child_dict[wrapper.id] = keep
+        # The alternatives of a modified residue and its unmodified form differ
+        # in hetero flag (#215): key the residue kept by its own id.
+        del chain.child_dict[wrapper.id]
+        chain.child_dict[keep.id] = keep
+        lookup = getattr(chain, "het_resseq_lookup", None)
+        if lookup is not None:
+            lookup.pop(wrapper.id[1], None)
+            if keep.id[0].startswith("H_") or keep.id[2] != " ":
+                lookup[keep.id[1]] = keep.id
         keep.set_parent(chain)
         _report_kept_residue(chain, wrapper.id[1], keep.resname)
     else:
