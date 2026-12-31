@@ -227,6 +227,20 @@ def test_modified_residue_alternative_of_an_atom_residue():
     assert len(list(chain.get_atoms())) == 3
 
 
+def test_same_name_under_both_flags_is_not_an_alternative():
+    """From the Macroscope review of #260: an ATOM ALA and a HETATM ALA at one
+    position raised AssertionError (alternatives must differ in name)."""
+    lines = [
+        _ca(1, "ATOM", "ALA", 1, 0.0),
+        _ca(2, "HETATM", "ALA", 1, 0.5),
+        _ca(3, "ATOM", "GLY", 2, 3.8),
+    ]
+    structure = _parse_lines(lines)
+    polymer = structure[0].child_list[0]
+    assert [r.resname for r in polymer] == ["ALA", "GLY"]
+    assert not any(isinstance(r, DisorderedResidue) for r in polymer)
+
+
 def test_modified_residue_stays_in_its_polymer_chain():
     """#178: a HETATM residue of the polymer (MSE) is not taken for a ligand."""
     lines = [

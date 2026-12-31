@@ -154,10 +154,17 @@ def _split_polymer_hetatms(chain, atom_residues, extended_lookup):
             at_position[(resseq, icode)] = res
             polymer.append(res)
             continue
+        names = same.child_dict if same.is_disordered() == 2 else {same.resname}
+        if res.resname in names:
+            # the same name under both flags is not an alternative
+            others.append(res)
+            continue
         if same.is_disordered() != 2:
             disordered = DisorderedResidue(same.id)
             disordered.disordered_add(same)
-            polymer[polymer.index(same)] = disordered
+            # by identity: Entity.__eq__ compares ids
+            index = next(i for i, r in enumerate(polymer) if r is same)
+            polymer[index] = disordered
             at_position[(resseq, icode)] = disordered
             same = disordered
         same.disordered_add(res)
