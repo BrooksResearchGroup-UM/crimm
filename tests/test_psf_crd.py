@@ -251,6 +251,67 @@ def test_load_psf_crd_restores_disulfide_bonds(written):
     assert pairs == {frozenset((3, 40)), frozenset((4, 32)), frozenset((16, 26))}
 
 
+def _round_trip(model, tmp_path, **psf_options):
+    psf_path, crd_path = str(tmp_path / "t.psf"), str(tmp_path / "t.crd")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        write_psf(model, psf_path, **psf_options)
+        write_crd(model, crd_path)
+    return reload(psf_path, crd_path)
+
+
+def test_disulfides_reload_from_a_psf_with_numeric_atom_types(tmp_path):
+    """From the Macroscope review of #264: with numeric atom types (xplor=False)
+    a patch that only deletes HG1 (CYSD) could tie with DISU; the PSF bond
+    between the SG atoms decides."""
+    from conftest import make_organized_model
+
+    model = make_organized_model("1crn")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True)
+    reloaded = _round_trip(model, tmp_path, xplor=False)
+    assert len(reloaded.topology.bonds) == len(model.topology.bonds)
+    for a, b in reloaded.connect_atoms["disulf"]:
+        for residue in (a.parent, b.parent):
+            assert residue.topo_definition.disulfide
+
+
+def test_disu_applies_to_a_definition_without_hg1():
+    """From the Macroscope review of #264: DISU on a definition whose HG1 an
+    earlier patch deleted (CYSD) raised KeyError."""
+    from crimm.Modeller.TopoLoader import ResiduePatcher, ResidueTopologySet
+
+    definitions = ResidueTopologySet("protein")
+    cysd = ResiduePatcher().patch_residue_definition(
+        definitions["CYS"], definitions["CYSD"]
+    )
+    assert "HG1" not in cysd.atom_dict
+    patched = ResiduePatcher().patch_disulfide_residue(cysd)
+    assert patched.disulfide
+    assert patched["SG"].atom_type == "SM"
+
+
+def test_disulfide_on_a_one_residue_segment_reloads(tmp_path):
+    """From the Macroscope review of #264: Cys40 alone in its segment (39 and 41
+    removed) carries ACE, CT3 and DISU, three patches to infer."""
+    from conftest import make_organized_model
+
+    model = make_organized_model("1crn")
+    chain = model.protein[0]
+    for number in (39, 41):
+        chain.detach_child(chain[number].id)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, allow_segments=True, QUIET=True)
+    reloaded = _round_trip(model, tmp_path)
+    assert len(reloaded.topology.bonds) == len(model.topology.bonds)
+    (alone,) = [c for c in reloaded.protein if len(c) == 1]
+    cys = alone.residues[0]
+    assert cys.topo_definition.disulfide
+    assert all(atom.topo_definition is not None for atom in cys)
+
+
 def test_reloaded_terminal_disulfide_keeps_its_definitions(tmp_path):
     """#208 with #162: a disulfide between terminal-patched cysteines survives a
     PSF/CRD round trip with the same atom types and charges."""

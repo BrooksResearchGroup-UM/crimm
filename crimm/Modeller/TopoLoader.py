@@ -2488,6 +2488,12 @@ class TopologyGenerator:
             psf_atom_map[key] = psf_atom
         psf_lonepair_map = self._build_psf_lonepair_map(psf_data)
 
+        # A CRD has no connectivity: the disulfides come from the PSF bonds (#162)
+        disulfides = self._disulfides_from_psf(model, psf_data)
+        self._disulfide_residues = {
+            id(atom.parent) for pair in disulfides for atom in pair
+        }
+
         # Process each chain
         for chain in model:
             chain_type = getattr(chain, "chain_type", "")
@@ -2577,8 +2583,7 @@ class TopologyGenerator:
                 topology = HeterogenTopology()
             chain.topology = topology.load_chain(chain)
 
-        # A CRD has no connectivity: the disulfides come from the PSF bonds (#162)
-        disulfides = self._disulfides_from_psf(model, psf_data)
+        self._disulfide_residues = set()
         if disulfides:
             model.connect_atoms["disulf"] = disulfides
         # Build model topology
@@ -2679,10 +2684,17 @@ class TopologyGenerator:
         trials = self._inference_trials.setdefault(id(self.cur_defs), {})
 
         candidates = self._candidate_patches(res_def, present)
-        for n_patches in range(1, self._MAX_INFERRED_PATCHES + 1):
+        # A cysteine the PSF bonds to another by SG carries DISU (#162); with
+        # numeric atom types a patch that only deletes HG1 (CYSD) could tie
+        in_disulfide = id(residue) in getattr(self, "_disulfide_residues", ())
+        # a residue alone in its chain can carry both terminal patches and DISU
+        max_patches = self._MAX_INFERRED_PATCHES + (1 if patch_loc == "BOTH" else 0)
+        for n_patches in range(1, max_patches + 1):
             for combo in permutations(candidates, n_patches):
                 # DISU goes last, on top of a terminal patch if any (#208)
                 if "DISU" in combo[:-1]:
+                    continue
+                if in_disulfide and "DISU" in candidates and combo[-1] != "DISU":
                     continue
                 definition = res_def
                 for i_patch, patch in enumerate(combo):
@@ -3301,7 +3313,10 @@ class ResiduePatcher:
 
         self.res = deepcopy(res_def)
         remove_name = "HG1"
-        self.res.removed_atom_dict[remove_name] = self.res.atom_dict.pop(remove_name)
+        if remove_name in self.res.atom_dict:  # a patch may have deleted it
+            self.res.removed_atom_dict[remove_name] = self.res.atom_dict.pop(
+                remove_name
+            )
         self._remove_atom_from_bonds(remove_name)
         self._remove_atom_from_ic(remove_name)
         for param_attr in (
