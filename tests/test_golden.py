@@ -5,7 +5,7 @@ run ``pytest tests/test_golden.py --update-golden`` and commit the regenerated f
 ``CHANGELOG.md`` entry; the changed bytes then show in the pull request.
 
 Golden files must not encode known bugs. Each of these fixes adds its file:
-1BNA waits for #45. 3PTB is written with
+1BNA waits for #163 (nucleotide charge groups). 3PTB is written with
 ``drop_untyped_chains=True``: its benzamidine has no topology without CGenFF (#46).
 """
 
