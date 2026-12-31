@@ -243,3 +243,16 @@ def test_each_model_gets_links_to_its_own_copies():
                 assert a - b < 3.0, kind
     assert len(models[0].connect_atoms["disulf"]) == 12
     assert len(models[1].connect_atoms["disulf"]) == 12
+
+
+def test_assembly_copies_have_their_own_disulfides():
+    """#256, from the strict xfail of #259: each copy's pairs are its own atoms."""
+    model = parse("1crn", [(1, "(1,2)", "A")], {1: IDENTITY, 2: FOURFOLD})
+    expected = {
+        frozenset((id(chain[i]["SG"]), id(chain[j]["SG"])))
+        for chain in model
+        for i, j in [(3, 40), (4, 32), (16, 26)]
+    }
+    pairs = model.connect_atoms["disulf"]
+    assert {frozenset(map(id, pair)) for pair in pairs} == expected
+    assert len(pairs) == len(expected)
