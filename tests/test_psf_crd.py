@@ -238,15 +238,42 @@ def test_load_psf_crd_restores_terminal_patches(
     assert_same_definitions(model.protein[0], reloaded.protein[0])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#162: load_psf_crd drops the disulfide bonds: the CRD has no connectivity, so "
-    "model.topology has 658 bonds for 1CRN where the original has 661",
-)
 def test_load_psf_crd_restores_disulfide_bonds(written):
+    """#162: the CRD has no connectivity, so the 3 disulfides of 1CRN were lost."""
     model, psf_path, crd_path = written("1crn")
     reloaded = reload(psf_path, crd_path)
     assert len(reloaded.topology.bonds) == len(model.topology.bonds)
+    assert len(reloaded.topology.dihedrals) == len(model.topology.dihedrals)
+    pairs = {
+        frozenset(atom.parent.id[1] for atom in pair)
+        for pair in reloaded.connect_atoms["disulf"]
+    }
+    assert pairs == {frozenset((3, 40)), frozenset((4, 32)), frozenset((16, 26))}
+
+
+def test_reloaded_terminal_disulfide_keeps_its_definitions(tmp_path):
+    """#208 with #162: a disulfide between terminal-patched cysteines survives a
+    PSF/CRD round trip with the same atom types and charges."""
+    from conftest import make_organized_model
+
+    model = make_organized_model("1crn")
+    chain = model.protein[0]
+    for residue in list(chain):
+        if not 3 <= residue.id[1] <= 40:
+            chain.detach_child(residue.id)
+    psf_path, crd_path = str(tmp_path / "t.psf"), str(tmp_path / "t.crd")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True)
+        write_psf(model, psf_path)
+        write_crd(model, crd_path)
+    reloaded = reload(psf_path, crd_path)
+    assert len(reloaded.topology.bonds) == len(model.topology.bonds)
+    first, last = reloaded.protein[0].residues[0], reloaded.protein[0].residues[-1]
+    for residue in (first, last):
+        assert residue["SG"].topo_definition.atom_type == "SM"
+    assert first.topo_definition.patch_with == "ACE"
+    assert last.topo_definition.patch_with == "CT3"
 
 
 def test_loading_infers_dna_patches(shared_prepared):

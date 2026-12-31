@@ -97,6 +97,8 @@ class ResidueDefinition:
         self.assign_donor_acceptor()
         self.create_atom_lookup_dict()
         self.patch_with = None
+        # DISU applied on top of this definition (which may be terminal-patched)
+        self.disulfide = False
 
     def __len__(self):
         """Return the number of atom definitions."""
