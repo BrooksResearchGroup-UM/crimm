@@ -165,3 +165,31 @@ def test_unreadable_oper_expression_raises(expression):
 
     with pytest.raises(ValueError, match="Cannot read"):
         expand_oper_expression(expression)
+
+
+def _disulfides(model):
+    return sorted(
+        (a.parent.parent.id, a.parent.id[1], b.parent.parent.id, b.parent.id[1])
+        for a, b in model.connect_atoms["disulf"]
+    )
+
+
+def test_each_assembly_copy_gets_its_own_disulfides():
+    """#256: the copy of 1CRN chain A had none of its Cys3-40, 4-32, 16-26 pairs."""
+    model = parse("1crn", [(1, "(1,2)", "A")], {1: IDENTITY, 2: FOURFOLD})
+    pairs = [(3, 40), (4, 32), (16, 26)]
+    assert _disulfides(model) == sorted(
+        [("A", i, "A", j) for i, j in pairs] + [("B", i, "B", j) for i, j in pairs]
+    )
+    for a, b in model.connect_atoms["disulf"]:
+        assert a.parent.parent is b.parent.parent
+        assert a - b == pytest.approx(2.03, abs=0.1)
+
+
+def test_copy_without_identity_keeps_its_disulfides():
+    """The only copy is moved: the records follow it, under the deposited id."""
+    model = parse("1crn", [(1, "2", "A")], {2: FOURFOLD})
+    assert [chain.id for chain in model] == ["A"]
+    assert len(model.connect_atoms["disulf"]) == 3
+    for a, b in model.connect_atoms["disulf"]:
+        assert a - b == pytest.approx(2.03, abs=0.1)

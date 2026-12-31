@@ -107,6 +107,31 @@ def _links_symmetry_copies(connect):
     return str(first) != str(second)
 
 
+def _map_records_to_copies(conn_dict, chain_map):
+    """Apply each connection record to every assembly copy that holds both of
+    its partners under the same operators, with the copies' chain ids (#256).
+    A record whose partners are never placed together is left out."""
+    mapped = {}
+    for conn_type, records in conn_dict.items():
+        new_records = []
+        seen = set()
+        for record in records:
+            for chain_ids in chain_map.values():
+                if not all(partner["chain"] in chain_ids for partner in record):
+                    continue
+                new_record = tuple(
+                    {**partner, "chain": chain_ids[partner["chain"]]}
+                    for partner in record
+                )
+                # by record and copy: two water records can read alike (#256)
+                key = (id(record), tuple(p["chain"] for p in new_record))
+                if key not in seen:
+                    seen.add(key)
+                    new_records.append(new_record)
+        mapped[conn_type] = new_records
+    return mapped
+
+
 class MMCIFParser:
     """Parser class for standard mmCIF files from PDB"""
 
@@ -130,6 +155,7 @@ class MMCIFParser:
         self.model_template = None
         self._auth_chain_ids = {}  # label_asym_id: auth_asym_id
         self._missing_res_by_auth_chain = {}
+        self._assembly_chain_map = None
         self.structure_id = None
         self.assembly_dict = None
         self.symmetry_ops = None
@@ -480,15 +506,17 @@ class MMCIFParser:
         return matrix, vector
 
     def _find_chain_placements(self, model):
-        """Return (chain, matrix, vector) for every copy of a chain in the first
-        assembly, in the order of the assembly entries"""
+        """Return (chain, matrix, vector, operator key) for every copy of a chain
+        in the first assembly, in the order of the assembly entries. Copies made
+        with the same operators share the key."""
         placements = []
         for entry in self._first_assembly_entries():
             entry_chain_ids = entry.asym_id_list.split(",")
             chains = [chain for chain in model if chain.id in entry_chain_ids]
             for op_ids in expand_oper_expression(entry.oper_expression):
                 matrix, vector = self._compose_operators(op_ids)
-                placements.extend((chain, matrix, vector) for chain in chains)
+                key = tuple(str(op_id) for op_id in op_ids)
+                placements.extend((chain, matrix, vector, key) for chain in chains)
         return placements
 
     def _execute_symmetry_operations(self, model):
@@ -502,25 +530,31 @@ class MMCIFParser:
             return
         placements = self._find_chain_placements(model)
         kept = {}
-        for i, (chain, matrix, vector) in enumerate(placements):
+        for i, (chain, matrix, vector, _key) in enumerate(placements):
             if _is_identity(matrix, vector):
                 kept.setdefault(chain.id, i)
-        for i, (chain, _matrix, _vector) in enumerate(placements):
+        for i, (chain, _matrix, _vector, _key) in enumerate(placements):
             kept.setdefault(chain.id, i)
 
         last_idx = max(letters_to_index(chain.id) for chain in model)
         copies = []
-        for i, (chain, matrix, vector) in enumerate(placements):
+        # operator key: {deposited label chain id: id of its copy in the model},
+        # so connection records can be applied to each copy (#256)
+        chain_map = {}
+        for i, (chain, matrix, vector, key) in enumerate(placements):
             if kept[chain.id] == i:
+                chain_map.setdefault(key, {})[chain.id] = chain.id
                 continue
             last_idx += 1
             chain_copy = _detached_copy(chain)
             chain_copy.id = index_to_letters(last_idx)
             _transform(chain_copy, matrix, vector)
             copies.append(chain_copy)
+            chain_map.setdefault(key, {})[chain.id] = chain_copy.id
+        self._assembly_chain_map = chain_map
         # the originals move last, after all copies are made from them
         for i in kept.values():
-            _transform(*placements[i])
+            _transform(*placements[i][:3])
         for chain_copy in copies:
             model.add(chain_copy)
         if copies:
@@ -535,6 +569,7 @@ class MMCIFParser:
         """build the structure with structure builder object and mmcif dict"""
         sb = self._structure_builder
         self.model_template = self.create_model_template()
+        self._assembly_chain_map = None
 
         all_anisou = self.cifdict.create_namedtuples("atom_site_anisotrop")
         if structure_id is None:
@@ -673,6 +708,8 @@ class MMCIFParser:
                 cur_connect.append(record_dict)
             else:
                 conn_dict[conn_type].append(tuple(cur_connect))
+        if self._assembly_chain_map:
+            conn_dict = _map_records_to_copies(conn_dict, self._assembly_chain_map)
         if to_symmetry_copy:
             counts = ", ".join(f"{n} {kind}" for kind, n in to_symmetry_copy.items())
             warnings.warn(
