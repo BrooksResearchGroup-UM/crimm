@@ -125,7 +125,7 @@ def separate_solvent(residues):
     return het, water
 
 
-def _split_polymer_hetatms(chain, extended_lookup):
+def _split_polymer_hetatms(chain, atom_residues, extended_lookup):
     """Split the residues of a chain that has ATOM residues into its polymer and
     the rest (ligands, ions, waters), keeping the chain's order.
 
@@ -135,13 +135,15 @@ def _split_polymer_hetatms(chain, extended_lookup):
     an alternative of it (MET/MSE at one position): the two become one
     DisorderedResidue (#178).
     """
-    atom_numbers = [res.id[1] for res in chain if res.id[0] == " "]
+    # ATOM records, whatever flag check_chain_type has given them since (H_MSE)
+    from_atom_records = {id(res) for res in atom_residues}
+    atom_numbers = [res.id[1] for res in atom_residues]
     first, last = min(atom_numbers), max(atom_numbers)
     polymer, others = [], []
     at_position = {}
     for res in chain:
         hetflag, resseq, icode = res.get_id()
-        is_polymer = hetflag == " " or (
+        is_polymer = id(res) in from_atom_records or (
             res.resname in extended_lookup and first <= resseq <= last
         )
         if not is_polymer:
@@ -189,7 +191,7 @@ def find_chain_type(chain):
     # HETATM residues of a chain with ATOM residues are its modified residues,
     # or ligands, ions and waters given the polymer's chain ID, as most PDB
     # files do; those become chains of their own instead of being dropped (#178).
-    polymer, others = _split_polymer_hetatms(chain, extended)
+    polymer, others = _split_polymer_hetatms(chain, residues, extended)
     het, water = separate_solvent(others)
     return [
         (chain_type, chain.id, polymer),
