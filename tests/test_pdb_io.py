@@ -1,6 +1,7 @@
 """PDB string output and the PDB parser."""
 
 import io
+import warnings
 
 import numpy as np
 import pytest
@@ -154,12 +155,8 @@ def test_include_alt_writes_all_locations(load_structure):
     assert n_records(get_pdb_str(model, include_alt=True)) == 606
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#178: find_chain_type returns only the polymer of a chain that has ATOM "
-    "residues and discards its HETATM residues and waters",
-)
 def test_pdb_parser_keeps_hetatm_residues_of_a_polymer_chain():
+    """#178: ligands and waters with the polymer's chain ID used to be dropped."""
     lines = [
         "ATOM      1  CA  ALA A   1       0.000   0.000   3.000  1.00  0.00           C  ",
         "HETATM    2  C1  ALD A 101       0.000   0.000   6.000  1.00  0.00           C  ",
@@ -170,6 +167,33 @@ def test_pdb_parser_keeps_hetatm_residues_of_a_polymer_chain():
     )
     resnames = sorted(res.resname for res in structure.get_residues())
     assert resnames == ["ALA", "ALD", "HOH"]
+    found = [(c.chain_type, [r.resname for r in c]) for c in structure[0]]
+    assert found == [
+        ("Polypeptide(L)", ["ALA"]),
+        ("Heterogens", ["ALD"]),
+        ("Solvent", ["HOH"]),
+    ]
+    assert len({c.id for c in structure[0]}) == 3
+
+
+def test_modified_residue_stays_in_its_polymer_chain():
+    """#178: a HETATM residue of the polymer (MSE) is not taken for a ligand."""
+    lines = [
+        "ATOM      1  CA  ALA A   1       0.000   0.000   3.000  1.00  0.00           C  ",
+        "HETATM    2  CA  MSE A   2       0.000   0.000   6.800  1.00  0.00           C  ",
+        "ATOM      3  CA  GLY A   3       0.000   0.000  10.600  1.00  0.00           C  ",
+        "HETATM    4  C1  ALD A 101       5.000   0.000   6.000  1.00  0.00           C  ",
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        structure = PDBParser(QUIET=True).get_structure(
+            io.StringIO("\n".join(lines) + "\nEND\n"), "modified"
+        )
+    found = [(c.chain_type, [r.resname for r in c]) for c in structure[0]]
+    assert found == [
+        ("Polypeptide(L)", ["ALA", "MSE", "GLY"]),
+        ("Heterogens", ["ALD"]),
+    ]
 
 
 @pytest.mark.xfail(

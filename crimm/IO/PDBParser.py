@@ -124,6 +124,22 @@ def separate_solvent(residues):
     return het, water
 
 
+def _split_polymer_hetatms(residues, het_residues, extended_lookup):
+    """Split the HETATM residues of a polymer chain into the modified residues
+    of the polymer (a name in ``extended_lookup``, e.g. MSE, numbered within the
+    polymer's span) and the rest (ligands, ions, waters). Order is kept."""
+    numbers = [res.id[1] for res in residues]
+    first, last = min(numbers), max(numbers)
+    polymer, others = list(residues), []
+    for res in het_residues:
+        if res.resname in extended_lookup and first <= res.id[1] <= last:
+            polymer.append(res)
+        else:
+            others.append(res)
+    polymer.sort(key=lambda res: (res.id[1], res.id[2]))
+    return polymer, others
+
+
 def find_chain_type(chain):
     residues = []
     het_residues = []
@@ -133,23 +149,30 @@ def find_chain_type(chain):
             residues.append(res)
         else:
             het_residues.append(res)
-    if residues:
-        if check_chain_type(
-            residues, protein_letters_3to1, protein_letters_3to1_extended
-        ):
-            return [("Polypeptide(L)", chain.id, residues)]
-        elif check_chain_type(
-            residues, nucleic_letters_3to1, nucleic_letters_3to1_extended
-        ):
-            return [("Polyribonucleotide", chain.id, residues)]
-        elif check_chain_type(residues, CHARMM_PDB_ION_NAMES, None):
-            return [("Ion", chain.id, residues)]
-        else:
-            warnings.warn(f"Chain type cannot be determined for {chain.get_full_id()}")
-            return [("Chain", chain.id, residues)]
-    else:
+    if not residues:
         het, water = separate_solvent(het_residues)
         return [("Heterogens", chain.id, het), ("Solvent", chain.id, water)]
+    if check_chain_type(residues, protein_letters_3to1, protein_letters_3to1_extended):
+        chain_type, extended = "Polypeptide(L)", protein_letters_3to1_extended
+    elif check_chain_type(
+        residues, nucleic_letters_3to1, nucleic_letters_3to1_extended
+    ):
+        chain_type, extended = "Polyribonucleotide", nucleic_letters_3to1_extended
+    elif check_chain_type(residues, CHARMM_PDB_ION_NAMES, None):
+        chain_type, extended = "Ion", {}
+    else:
+        warnings.warn(f"Chain type cannot be determined for {chain.get_full_id()}")
+        chain_type, extended = "Chain", {}
+    # HETATM residues of a chain with ATOM residues are its modified residues,
+    # or ligands, ions and waters given the polymer's chain ID, as most PDB
+    # files do; those become chains of their own instead of being dropped (#178).
+    polymer, others = _split_polymer_hetatms(residues, het_residues, extended)
+    het, water = separate_solvent(others)
+    return [
+        (chain_type, chain.id, polymer),
+        ("Heterogens", chain.id, het),
+        ("Solvent", chain.id, water),
+    ]
 
 
 def convert_chains(chains):
