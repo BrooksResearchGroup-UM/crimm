@@ -21,10 +21,12 @@ FOURFOLD = (np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]), np.array([10.0, 0, 5])
 THREEFOLD = (np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]]), np.array([0, 20.0, 0]))
 
 
-def parse(pdb_id, generators, operators, **options):
+def parse(pdb_id, generators, operators, text=None, **options):
     """Parse a fixture with other assembly records. ``generators`` holds rows of
-    (assembly id, operator expression, chain ids); ``operators`` maps ids to operators."""
-    text = (DATA_DIR / f"{pdb_id}.cif").read_text()
+    (assembly id, operator expression, chain ids); ``operators`` maps ids to operators.
+    ``text`` replaces the fixture's text."""
+    if text is None:
+        text = (DATA_DIR / f"{pdb_id}.cif").read_text()
     blocks = [
         block
         for block in re.split(r"(?m)^#\s*$\n?", text)
@@ -46,10 +48,12 @@ def parse(pdb_id, generators, operators, **options):
         )
     blocks.append("\n".join(records) + "\n")
 
+    all_models = options.pop("all_models", False)
     parser = MMCIFParser(**{"QUIET": True, **options})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return parser.get_structure(io.StringIO("#\n".join(blocks) + "#\n")).models[0]
+        structure = parser.get_structure(io.StringIO("#\n".join(blocks) + "#\n"))
+    return structure.models if all_models else structure.models[0]
 
 
 def moved(coords, *operators):
@@ -193,3 +197,49 @@ def test_copy_without_identity_keeps_its_disulfides():
     assert len(model.connect_atoms["disulf"]) == 3
     for a, b in model.connect_atoms["disulf"]:
         assert a - b == pytest.approx(2.03, abs=0.1)
+
+
+def _metal_links(model):
+    return sorted(
+        (a.parent.parent.id, b.parent.parent.id)
+        for a, b in model.connect_atoms["metalc"]
+    )
+
+
+def test_links_between_chains_moved_by_equal_transforms_are_kept():
+    """From the Macroscope review of #262: 3PTB's protein (A) and calcium (B) are
+    placed by two operators that are the same transform; their metal links stay."""
+    model = parse("3ptb", [(1, "2", "A"), (1, "3", "B")], {2: FOURFOLD, 3: FOURFOLD})
+    links = _metal_links(model)
+    assert links and set(links) == {("A", "B")}
+    for a, b in model.connect_atoms["metalc"]:
+        assert a - b < 3.0
+
+
+def test_each_model_gets_links_to_its_own_copies():
+    """From the Macroscope review of #262: model 2 of this 3PTB has only the
+    protein, so its copy of A is named B, while B is the calcium in model 1."""
+    lines = (DATA_DIR / "3ptb.cif").read_text().splitlines(keepends=True)
+    atoms = [i for i, line in enumerate(lines) if line.startswith(("ATOM", "HETATM"))]
+    model_2 = [
+        line.rstrip()[:-1] + "2 \n"
+        for line in lines[atoms[0] : atoms[-1] + 1]
+        if line.split()[6] == "A"
+    ]
+    text = "".join(lines[: atoms[-1] + 1] + model_2 + lines[atoms[-1] + 1 :])
+    models = parse(
+        "3ptb",
+        [(1, "1,2", "A,B,C,D")],
+        {1: IDENTITY, 2: FOURFOLD},
+        text=text,
+        first_model_only=False,
+        all_models=True,
+    )
+    assert len(models) == 2
+    for model in models:
+        for kind, pairs in model.connect_atoms.items():
+            for a, b in pairs:
+                assert a.get_parent().get_parent().get_parent() is model
+                assert a - b < 3.0, kind
+    assert len(models[0].connect_atoms["disulf"]) == 12
+    assert len(models[1].connect_atoms["disulf"]) == 12

@@ -155,7 +155,7 @@ class MMCIFParser:
         self.model_template = None
         self._auth_chain_ids = {}  # label_asym_id: auth_asym_id
         self._missing_res_by_auth_chain = {}
-        self._assembly_chain_map = None
+        self._assembly_chain_maps = {}  # model id: {transform: {chain: copy}}
         self.structure_id = None
         self.assembly_dict = None
         self.symmetry_ops = None
@@ -506,16 +506,18 @@ class MMCIFParser:
         return matrix, vector
 
     def _find_chain_placements(self, model):
-        """Return (chain, matrix, vector, operator key) for every copy of a chain
+        """Return (chain, matrix, vector, transform key) for every copy of a chain
         in the first assembly, in the order of the assembly entries. Copies made
-        with the same operators share the key."""
+        with the same transform share the key."""
         placements = []
         for entry in self._first_assembly_entries():
             entry_chain_ids = entry.asym_id_list.split(",")
             chains = [chain for chain in model if chain.id in entry_chain_ids]
             for op_ids in expand_oper_expression(entry.oper_expression):
                 matrix, vector = self._compose_operators(op_ids)
-                key = tuple(str(op_id) for op_id in op_ids)
+                # by the transform itself: two operator expressions can compose
+                # to the same transform
+                key = tuple(np.round(np.append(np.ravel(matrix), vector), 3))
                 placements.extend((chain, matrix, vector, key) for chain in chains)
         return placements
 
@@ -538,7 +540,7 @@ class MMCIFParser:
 
         last_idx = max(letters_to_index(chain.id) for chain in model)
         copies = []
-        # operator key: {deposited label chain id: id of its copy in the model},
+        # transform key: {deposited label chain id: id of its copy in the model},
         # so connection records can be applied to each copy (#256)
         chain_map = {}
         for i, (chain, matrix, vector, key) in enumerate(placements):
@@ -551,7 +553,7 @@ class MMCIFParser:
             _transform(chain_copy, matrix, vector)
             copies.append(chain_copy)
             chain_map.setdefault(key, {})[chain.id] = chain_copy.id
-        self._assembly_chain_map = chain_map
+        self._assembly_chain_maps[model.get_id()] = chain_map
         # the originals move last, after all copies are made from them
         for i in kept.values():
             _transform(*placements[i][:3])
@@ -569,7 +571,7 @@ class MMCIFParser:
         """build the structure with structure builder object and mmcif dict"""
         sb = self._structure_builder
         self.model_template = self.create_model_template()
-        self._assembly_chain_map = None
+        self._assembly_chain_maps = {}  # model id: {transform: {chain: copy}}
 
         all_anisou = self.cifdict.create_namedtuples("atom_site_anisotrop")
         if structure_id is None:
@@ -708,8 +710,6 @@ class MMCIFParser:
                 cur_connect.append(record_dict)
             else:
                 conn_dict[conn_type].append(tuple(cur_connect))
-        if self._assembly_chain_map:
-            conn_dict = _map_records_to_copies(conn_dict, self._assembly_chain_map)
         if to_symmetry_copy:
             counts = ", ".join(f"{n} {kind}" for kind, n in to_symmetry_copy.items())
             warnings.warn(
@@ -717,4 +717,14 @@ class MMCIFParser:
                 "(ptnr1_symmetry and ptnr2_symmetry differ): the partner is not "
                 "in the deposited model."
             )
-        self._structure_builder.set_connect(conn_dict)
+        if not self._assembly_chain_maps:
+            self._structure_builder.set_connect(conn_dict)
+            return
+        # Each model has its own copies (#256)
+        self._structure_builder.share_blank_atoms()
+        for model in self._structure_builder.structure:
+            chain_map = self._assembly_chain_maps.get(model.get_id())
+            if chain_map is None:
+                model.set_connect(conn_dict)
+            else:
+                model.set_connect(_map_records_to_copies(conn_dict, chain_map))
