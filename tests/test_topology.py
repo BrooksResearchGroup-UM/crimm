@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from Bio.PDB.Polypeptide import PPBuilder
 from Bio.PDB.vectors import calc_dihedral
-from conftest import ALL_IDS, EXPECTED, parse_structure
+from conftest import ALL_IDS, EXPECTED, make_organized_model, parse_structure
 
 from crimm.Modeller import TopologyGenerator
 from crimm.Modeller.TopoLoader import prm_path_dict
@@ -645,3 +645,46 @@ def test_generator_works_after_a_residue_named_like_a_patch(resname):
         "__" in key and key.startswith(resname)
         for key in generator.res_def_dict["protein"].patched_defs
     )
+
+
+def _crambin_from_cys3_to_cys40(**options):
+    """1CRN residues 3-40: the disulfide Cys3-Cys40 joins the two terminal
+    residues, each with its terminal patch."""
+    model = make_organized_model("1crn")
+    chain = model.protein[0]
+    for residue in list(chain):
+        if not 3 <= residue.id[1] <= 40:
+            chain.detach_child(residue.id)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True, **options)
+    return model
+
+
+def test_disulfide_between_terminal_cysteines():
+    """#208: a disulfide on a terminal-patched cysteine raised "Modified
+    disulfides are not supported"."""
+    model = _crambin_from_cys3_to_cys40()
+    chain = model.protein[0]
+    first, last = chain[3], chain[40]
+    for residue, patch in ((first, "ACE"), (last, "CT3")):
+        assert residue.topo_definition.patch_with == patch
+        assert residue.topo_definition.disulfide
+        assert "HG1" not in residue
+        assert residue["SG"].topo_definition.atom_type == "SM"
+        assert residue["SG"].topo_definition.charge == pytest.approx(-0.08)
+        assert residue["CB"].topo_definition.charge == pytest.approx(-0.10)
+    assert "CAY" in first and "NT" in last  # the terminal patches are still there
+    pairs = {
+        frozenset(atom.parent.id[1] for atom in bond)
+        for bond in model.topology.disulfide_topology.bonds
+    }
+    assert pairs == {frozenset((3, 40)), frozenset((4, 32)), frozenset((16, 26))}
+
+
+def test_disulfide_partners_keep_their_own_definitions():
+    """Each cysteine gets its own patched definition, not its partner's."""
+    model = _crambin_from_cys3_to_cys40()
+    chain = model.protein[0]
+    assert chain[3].topo_definition is not chain[40].topo_definition
+    assert chain[4].topo_definition.patch_with == "DISU"

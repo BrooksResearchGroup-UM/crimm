@@ -400,3 +400,51 @@ def test_arc_loop_minimises_in_charmm(fresh_charmm):
         assert chain[resseq]["C"] - chain[resseq + 1]["N"] == pytest.approx(
             1.34, abs=0.05
         )
+
+
+def _crambin_from_cys3_to_cys40():
+    model = OrganizedModel(parse_structure("1crn", include_solvent=False).models[0])
+    chain = model.protein[0]
+    for residue in list(chain):
+        if not 3 <= residue.id[1] <= 40:
+            chain.detach_child(residue.id)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True)
+    return model
+
+
+def test_disulfide_between_terminal_cysteines_matches_charmm(fresh_charmm, tmp_path):
+    """#208: Cys3-Cys40 joins an ACE-capped and a CT3-capped cysteine; CHARMM
+    applies PATCH DISU on top of the terminal patches."""
+    import pycharmm.coor as coor
+    import pycharmm.generate as generate
+    import pycharmm.psf as psf
+    import pycharmm.read as read
+
+    model = _crambin_from_cys3_to_cys40()
+    chain = model.protein[0]
+    load(fresh_charmm, model)
+    from_crimm = charmm_psf(tmp_path / "from_crimm.psf")
+    crimm_energy = energy_terms()
+
+    crd_path = str(tmp_path / "model.crd")
+    write_crd(model, crd_path)
+    psf.delete_atoms()
+    segid = chain.residues[0].segid
+    read.sequence_string(" ".join(r.topo_definition.resname for r in chain))
+    generate.new_segment(
+        seg_name=segid, first_patch="ACE", last_patch="CT3", setup_ic=True
+    )
+    # CHARMM numbers the segment from 1; crimm keeps 3-40
+    offset = chain.residues[0].id[1] - 1
+    for a, b in model.connect_atoms["disulf"]:
+        first, second = a.parent.id[1] - offset, b.parent.id[1] - offset
+        generate.patch("DISU", f"{segid} {first} {segid} {second}")
+    read.coor_card(crd_path)
+    assert np.abs(coor.get_positions().to_numpy()).max() < 9999.0
+    from_crimm = _renumber_keys(from_crimm, {segid: offset})
+    assert_same_psf(from_crimm, charmm_psf(tmp_path / "generated.psf"))
+    generated = energy_terms()
+    for term in ENERGY_TERMS:
+        assert crimm_energy[term] == pytest.approx(generated[term], abs=1e-3), term

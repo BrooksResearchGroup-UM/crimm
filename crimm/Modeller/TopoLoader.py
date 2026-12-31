@@ -677,7 +677,10 @@ class DisulfideTopology:
         """Check if disulfide patch has already been applied"""
         if res.topo_definition is None:
             return False
-        return getattr(res.topo_definition, "patch_with", None) == "DISU"
+        topo_def = res.topo_definition
+        return getattr(topo_def, "disulfide", False) or (
+            getattr(topo_def, "patch_with", None) == "DISU"
+        )
 
     def _generate_disulide_bond_angles(self, SG1, SG2):
         """Generate angles for the disulfide bond"""
@@ -717,18 +720,6 @@ class DisulfideTopology:
                 atom_group.remove(HG1)
         warnings.warn(f"Removing HG1 from residue {res} for disulfide bond formation.")
 
-    @staticmethod
-    def _format_modified_disulfide_residue(residue):
-        topo_def = residue.topo_definition
-        patch_with = getattr(topo_def, "patch_with", None)
-        patch_loc = getattr(topo_def, "patch_loc", None)
-        patch_desc = "unpatched"
-        if patch_with is not None and patch_loc is not None:
-            patch_desc = f"{patch_with}@{patch_loc}"
-        elif patch_with is not None:
-            patch_desc = patch_with
-        return f"{residue.parent.id}:{residue.resname}{residue.id[1]} ({patch_desc})"
-
     def _create_disulfide(self, model: Model):
         if "disulf" not in model.connect_atoms:
             return
@@ -747,32 +738,17 @@ class DisulfideTopology:
 
             # Check if disulfide patch has already been applied
             # (e.g., if ModelTopology was already created earlier)
-            if not (self._disu_patch_applied(res1) and self._disu_patch_applied(res2)):
-                if getattr(res1.topo_definition, "is_modified", False) or getattr(
-                    res2.topo_definition, "is_modified", False
-                ):
-                    raise ValueError(
-                        "Modified disulfides are not supported: "
-                        f"{self._format_modified_disulfide_residue(res1)} <-> "
-                        f"{self._format_modified_disulfide_residue(res2)}"
-                    )
-                # Remove HG1 from both residues if present
-                self._remove_CYS_HG1(res1)
-                self._remove_CYS_HG1(res2)
-                ## TODO(#87): implement full DISU patching using patch definition
-                ## and update atom topo_definition automatically when patching
-                cys_def = patcher.patch_disulfide(
-                    res1.topo_definition, res2.topo_definition
-                )
-                res1.topo_definition = cys_def
-                res2.topo_definition = cys_def
-                res1["SG"].topo_definition = cys_def["SG"]
-                res2["SG"].topo_definition = cys_def["SG"]
-                res1["CB"].topo_definition = cys_def["CB"]
-                res2["CB"].topo_definition = cys_def["CB"]
-            else:
-                self._remove_CYS_HG1(res1)
-                self._remove_CYS_HG1(res2)
+            # DISU goes on top of each cysteine's own definition, which may
+            # carry a terminal patch, as CHARMM's PATCH DISU does (#208)
+            for res in (res1, res2):
+                self._remove_CYS_HG1(res)
+                if self._disu_patch_applied(res):
+                    continue
+                ## TODO(#87): apply DISU from its RTF patch definition
+                cys_def = patcher.patch_disulfide_residue(res.topo_definition)
+                res.topo_definition = cys_def
+                res["SG"].topo_definition = cys_def["SG"]
+                res["CB"].topo_definition = cys_def["CB"]
 
             chain1.topology.update()
             chain2.topology.update()
@@ -2183,10 +2159,16 @@ class TopologyGenerator:
     @staticmethod
     def _patched_definition_cache_key(res_def, patch, patch_loc):
         key_parts = [res_def.resname]
-        if getattr(res_def, "patch_with", None) is not None:
-            key_parts.append(res_def.patch_with)
-        if getattr(res_def, "patch_loc", None) is not None:
-            key_parts.append(res_def.patch_loc)
+        history = getattr(res_def, "patch_history", None)
+        if history:
+            # every patch so far, not only the last: ACE -> CNEU and NTER -> CNEU
+            # give different definitions
+            key_parts.extend(f"{name}@{loc}" for name, loc in history)
+        else:
+            if getattr(res_def, "patch_with", None) is not None:
+                key_parts.append(res_def.patch_with)
+            if getattr(res_def, "patch_loc", None) is not None:
+                key_parts.append(res_def.patch_loc)
         key_parts.extend([patch_loc.upper(), patch])
         return "__".join(key_parts)
 
@@ -2510,6 +2492,12 @@ class TopologyGenerator:
             psf_atom_map[key] = psf_atom
         psf_lonepair_map = self._build_psf_lonepair_map(psf_data)
 
+        # A CRD has no connectivity: the disulfides come from the PSF bonds (#162)
+        disulfides = self._disulfides_from_psf(model, psf_data)
+        self._disulfide_residues = {
+            id(atom.parent) for pair in disulfides for atom in pair
+        }
+
         # Process each chain
         for chain in model:
             chain_type = getattr(chain, "chain_type", "")
@@ -2599,9 +2587,50 @@ class TopologyGenerator:
                 topology = HeterogenTopology()
             chain.topology = topology.load_chain(chain)
 
+        self._disulfide_residues = set()
+        if disulfides:
+            model.connect_atoms["disulf"] = disulfides
+            # the records too: patch_disu_from_model reads connect_dict
+            model.connect_dict["disulf"] = [
+                tuple(
+                    {
+                        "chain": atom.parent.parent.id,
+                        "resname": atom.parent.resname,
+                        "resseq": atom.parent.id[1],
+                        "atom_id": atom.name,
+                        "altloc": None,
+                    }
+                    for atom in pair
+                )
+                for pair in disulfides
+            ]
         # Build model topology
         model.topology = ModelTopology(model)
         model.topology_loader = self
+
+    @staticmethod
+    def _disulfides_from_psf(model, psf_data):
+        """Pairs of model atoms for the PSF bonds between the SG atoms of two
+        cysteines (the bond DISU adds)."""
+        atoms = {
+            (
+                (getattr(atom.parent, "segid", "") or "").strip(),
+                str(atom.parent.id[1]).strip(),
+                atom.name.strip(),
+            ): atom
+            for atom in model.get_atoms()
+        }
+        by_serial = {}
+        for psf_atom in psf_data.atoms:
+            if psf_atom.atomname.strip() == "SG" and psf_atom.resname.strip() == "CYS":
+                key = (psf_atom.segid.strip(), psf_atom.resid.strip(), "SG")
+                if key in atoms:
+                    by_serial[psf_atom.serial] = atoms[key]
+        pairs = []
+        for i, j in psf_data.bonds:
+            if i in by_serial and j in by_serial:
+                pairs.append((by_serial[i], by_serial[j]))
+        return pairs
 
     # Most patches a loaded residue can carry: a terminal patch plus one more
     # (5TER + DEO5 on the first DNA residue, 3PHO + DEOX on the last).
@@ -2673,22 +2702,34 @@ class TopologyGenerator:
         trials = self._inference_trials.setdefault(id(self.cur_defs), {})
 
         candidates = self._candidate_patches(res_def, present)
-        for n_patches in range(1, self._MAX_INFERRED_PATCHES + 1):
+        # A cysteine the PSF bonds to another by SG carries DISU (#162); with
+        # numeric atom types a patch that only deletes HG1 (CYSD) could tie
+        in_disulfide = id(residue) in getattr(self, "_disulfide_residues", ())
+        # a residue alone in its chain can carry both terminal patches and DISU
+        max_patches = self._MAX_INFERRED_PATCHES + (1 if patch_loc == "BOTH" else 0)
+        for n_patches in range(1, max_patches + 1):
             for combo in permutations(candidates, n_patches):
-                # DISU is only applied to an otherwise unpatched CYS
-                if "DISU" in combo and len(combo) > 1:
+                # DISU goes last, on top of a terminal patch if any (#208)
+                if "DISU" in combo[:-1]:
+                    continue
+                if in_disulfide and "DISU" in candidates and combo[-1] != "DISU":
                     continue
                 definition = res_def
                 for i_patch, patch in enumerate(combo):
                     loc = patch_loc
                     if patch_loc == "BOTH":
                         loc = "NTER" if i_patch == 0 else "CTER"
+                    if patch == "DISU" and "HG1" not in definition.atom_dict:
+                        definition = None  # an earlier patch deleted HG1
+                        break
                     key = self._patched_definition_cache_key(
                         definition, patch, "MIDCHAIN" if patch == "DISU" else loc
                     )
                     definition = self._get_patched_definition(
                         definition, patch, loc, cache=trials
                     )
+                if definition is None:
+                    continue
                 score = n_mismatches(definition)
                 if score is not None and (best_score is None or score < best_score):
                     best_def, best_score, best_key = definition, score, key
@@ -2736,8 +2777,8 @@ class TopologyGenerator:
         A patch qualifies when every atom it defines is present and no atom it
         deletes is. Patches between residues (atom names such as ``1SG`` or
         ``+P``) and patches without atoms are left out; DISU, which crimm
-        applies through ``ResiduePatcher.patch_disulfide``, is added for a CYS
-        without HG1.
+        applies through ``ResiduePatcher.patch_disulfide_residue``, is added for
+        a CYS without HG1.
         """
         names = []
         for patch_def in self.cur_defs.patches:
@@ -2755,7 +2796,6 @@ class TopologyGenerator:
             res_def.resname == "CYS"
             and "HG1" in res_def.atom_dict
             and "HG1" not in present
-            and not res_def.is_modified
         ):
             names.append("DISU")
         return names
@@ -3264,26 +3304,41 @@ class ResiduePatcher:
         self._apply_patch()
         self.res.assign_donor_acceptor()
         self.res.create_atom_lookup_dict()
+        self.res.patch_history = [
+            *getattr(residue_definition, "patch_history", []),
+            (self.patch.resname, patch_loc),
+        ]
         self.res.patch_with = self.patch.resname
         self.res.patch_loc = patch_loc
         return self.res
 
     def patch_disulfide(self, res1: ResidueDefinition, res2: ResidueDefinition):
-        """Patch the disulfide bond between two cysteine residues"""
+        """Patch the disulfide bond between two cysteine residues. Return the
+        patched definition of ``res1``; use ``patch_disulfide_residue`` for each
+        residue, since each keeps its own (possibly terminal) patches."""
+        if not isinstance(res2, ResidueDefinition) or res2.resname != "CYS":
+            raise ValueError("res1 and res2 must be CYS residue definitions")
+        return self.patch_disulfide_residue(res1)
+
+    def patch_disulfide_residue(self, res_def: ResidueDefinition):
+        """Return a copy of a cysteine definition with DISU applied: HG1 deleted,
+        SG typed SM (-0.08), CB charged -0.10. A terminal patch on ``res_def``
+        is kept, since DISU changes only the side chain (#208)."""
         ## Disulfide bond patching is hard coded. The residue and atom definitions
         ## are modified here directly without using the DISU patch definition.
-        if not isinstance(res1, ResidueDefinition) or not isinstance(
-            res2, ResidueDefinition
-        ):
-            raise TypeError("res1 and res2 must be ResidueDefinition objects")
-        if res1.resname != "CYS" or res2.resname != "CYS":
-            raise ValueError("res1 and res2 must be CYS residues")
-        if res1.is_modified or res2.is_modified:
-            raise ValueError("res1 and res2 must not be modified")
+        if not isinstance(res_def, ResidueDefinition):
+            raise TypeError("res_def must be a ResidueDefinition object")
+        if res_def.resname != "CYS":
+            raise ValueError("res_def must be a CYS residue definition")
+        if getattr(res_def, "disulfide", False):
+            raise ValueError("DISU is already applied to this definition")
 
-        self.res = deepcopy(res1)
+        self.res = deepcopy(res_def)
         remove_name = "HG1"
-        self.res.removed_atom_dict[remove_name] = self.res.atom_dict.pop(remove_name)
+        if remove_name in self.res.atom_dict:  # a patch may have deleted it
+            self.res.removed_atom_dict[remove_name] = self.res.atom_dict.pop(
+                remove_name
+            )
         self._remove_atom_from_bonds(remove_name)
         self._remove_atom_from_ic(remove_name)
         for param_attr in (
@@ -3296,7 +3351,13 @@ class ResiduePatcher:
         self._remove_atom_from_cmap(self.res.cmap, remove_name)
         self.res.assign_donor_acceptor()
         self.res.create_atom_lookup_dict()
-        self.res.patch_with = "DISU"
+        if self.res.patch_with is None:
+            self.res.patch_with = "DISU"
+        self.res.disulfide = True
+        self.res.patch_history = [
+            *getattr(res_def, "patch_history", []),
+            ("DISU", "MIDCHAIN"),
+        ]
         # Modify atom types and charges for disulfide bond
         sulfur_def = self.res["SG"]
         sulfur_def.atom_type = "SM"

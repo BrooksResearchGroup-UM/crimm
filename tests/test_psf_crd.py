@@ -238,15 +238,139 @@ def test_load_psf_crd_restores_terminal_patches(
     assert_same_definitions(model.protein[0], reloaded.protein[0])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#162: load_psf_crd drops the disulfide bonds: the CRD has no connectivity, so "
-    "model.topology has 658 bonds for 1CRN where the original has 661",
-)
 def test_load_psf_crd_restores_disulfide_bonds(written):
+    """#162: the CRD has no connectivity, so the 3 disulfides of 1CRN were lost."""
     model, psf_path, crd_path = written("1crn")
     reloaded = reload(psf_path, crd_path)
     assert len(reloaded.topology.bonds) == len(model.topology.bonds)
+    assert len(reloaded.topology.dihedrals) == len(model.topology.dihedrals)
+    pairs = {
+        frozenset(atom.parent.id[1] for atom in pair)
+        for pair in reloaded.connect_atoms["disulf"]
+    }
+    assert pairs == {frozenset((3, 40)), frozenset((4, 32)), frozenset((16, 26))}
+
+
+def _round_trip(model, tmp_path, **psf_options):
+    psf_path, crd_path = str(tmp_path / "t.psf"), str(tmp_path / "t.crd")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        write_psf(model, psf_path, **psf_options)
+        write_crd(model, crd_path)
+    return reload(psf_path, crd_path)
+
+
+def test_disulfides_reload_from_a_psf_with_numeric_atom_types(tmp_path):
+    """From the Macroscope review of #264: with numeric atom types (xplor=False)
+    a patch that only deletes HG1 (CYSD) could tie with DISU; the PSF bond
+    between the SG atoms decides."""
+    from conftest import make_organized_model
+
+    model = make_organized_model("1crn")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True)
+    reloaded = _round_trip(model, tmp_path, xplor=False)
+    assert len(reloaded.topology.bonds) == len(model.topology.bonds)
+    for a, b in reloaded.connect_atoms["disulf"]:
+        for residue in (a.parent, b.parent):
+            assert residue.topo_definition.disulfide
+
+
+def test_disu_applies_to_a_definition_without_hg1():
+    """From the Macroscope review of #264: DISU on a definition whose HG1 an
+    earlier patch deleted (CYSD) raised KeyError."""
+    from crimm.Modeller.TopoLoader import ResiduePatcher, ResidueTopologySet
+
+    definitions = ResidueTopologySet("protein")
+    cysd = ResiduePatcher().patch_residue_definition(
+        definitions["CYS"], definitions["CYSD"]
+    )
+    assert "HG1" not in cysd.atom_dict
+    patched = ResiduePatcher().patch_disulfide_residue(cysd)
+    assert patched.disulfide
+    assert patched["SG"].atom_type == "SM"
+
+
+def test_patched_definitions_are_cached_by_their_whole_history():
+    """From the Macroscope review of #264: ACE then CNEU and NTER then CNEU gave
+    one cache key, the last patch's, though the definitions differ."""
+    from crimm.Modeller.TopoLoader import ResiduePatcher, ResidueTopologySet
+
+    definitions = ResidueTopologySet("protein")
+    keys = []
+    for first in ("ACE", "NTER"):
+        definition = ResiduePatcher().patch_residue_definition(
+            definitions["CYS"], definitions[first], patch_loc="NTER"
+        )
+        definition = ResiduePatcher().patch_residue_definition(
+            definition, definitions["CNEU"], patch_loc="NTER"
+        )
+        keys.append(
+            TopologyGenerator._patched_definition_cache_key(
+                definition, "DISU", "MIDCHAIN"
+            )
+        )
+    assert keys[0] != keys[1]
+
+
+def test_reloaded_disulfides_are_in_the_connect_records(written):
+    """From the Macroscope review of #264: patch_disu_from_model reads
+    connect_dict, which the reload left without the disulfides."""
+    _, psf_path, crd_path = written("1crn")
+    reloaded = reload(psf_path, crd_path)
+    records = reloaded.connect_dict["disulf"]
+    assert sorted(tuple(end["resseq"] for end in record) for record in records) == [
+        (3, 40),
+        (4, 32),
+        (16, 26),
+    ]
+    assert {end["atom_id"] for record in records for end in record} == {"SG"}
+
+
+def test_disulfide_on_a_one_residue_segment_reloads(tmp_path):
+    """From the Macroscope review of #264: Cys40 alone in its segment (39 and 41
+    removed) carries ACE, CT3 and DISU, three patches to infer."""
+    from conftest import make_organized_model
+
+    model = make_organized_model("1crn")
+    chain = model.protein[0]
+    for number in (39, 41):
+        chain.detach_child(chain[number].id)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, allow_segments=True, QUIET=True)
+    reloaded = _round_trip(model, tmp_path)
+    assert len(reloaded.topology.bonds) == len(model.topology.bonds)
+    (alone,) = [c for c in reloaded.protein if len(c) == 1]
+    cys = alone.residues[0]
+    assert cys.topo_definition.disulfide
+    assert all(atom.topo_definition is not None for atom in cys)
+
+
+def test_reloaded_terminal_disulfide_keeps_its_definitions(tmp_path):
+    """#208 with #162: a disulfide between terminal-patched cysteines survives a
+    PSF/CRD round trip with the same atom types and charges."""
+    from conftest import make_organized_model
+
+    model = make_organized_model("1crn")
+    chain = model.protein[0]
+    for residue in list(chain):
+        if not 3 <= residue.id[1] <= 40:
+            chain.detach_child(residue.id)
+    psf_path, crd_path = str(tmp_path / "t.psf"), str(tmp_path / "t.crd")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        TopologyGenerator().generate_model(model, QUIET=True)
+        write_psf(model, psf_path)
+        write_crd(model, crd_path)
+    reloaded = reload(psf_path, crd_path)
+    assert len(reloaded.topology.bonds) == len(model.topology.bonds)
+    first, last = reloaded.protein[0].residues[0], reloaded.protein[0].residues[-1]
+    for residue in (first, last):
+        assert residue["SG"].topo_definition.atom_type == "SM"
+    assert first.topo_definition.patch_with == "ACE"
+    assert last.topo_definition.patch_with == "CT3"
 
 
 def test_loading_infers_dna_patches(shared_prepared):
