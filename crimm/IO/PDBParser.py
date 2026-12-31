@@ -13,6 +13,7 @@ from Bio.PDB.PDBParser import PDBParser as _PDBParser
 from crimm.Data.components_dict import CHARMM_PDB_ION_NAMES
 from crimm.IO.StructureBuilder import StructureBuilder
 from crimm.StructEntities.Chain import Chain, Heterogens, Ion, PolymerChain, Solvent
+from crimm.StructEntities.Residue import DisorderedResidue
 from crimm.Utils.StructureUtils import index_to_letters
 
 protein_letters_3to1.update({"HSD": "H", "HSE": "H", "HSP": "H"})
@@ -124,19 +125,41 @@ def separate_solvent(residues):
     return het, water
 
 
-def _split_polymer_hetatms(residues, het_residues, extended_lookup):
-    """Split the HETATM residues of a polymer chain into the modified residues
-    of the polymer (a name in ``extended_lookup``, e.g. MSE, numbered within the
-    polymer's span) and the rest (ligands, ions, waters). Order is kept."""
-    numbers = [res.id[1] for res in residues]
-    first, last = min(numbers), max(numbers)
-    polymer, others = list(residues), []
-    for res in het_residues:
-        if res.resname in extended_lookup and first <= res.id[1] <= last:
-            polymer.append(res)
-        else:
+def _split_polymer_hetatms(chain, extended_lookup):
+    """Split the residues of a chain that has ATOM residues into its polymer and
+    the rest (ligands, ions, waters), keeping the chain's order.
+
+    A HETATM residue belongs to the polymer when its name is in
+    ``extended_lookup`` (a modified residue such as MSE) and it is numbered within
+    the polymer's span. A modified residue at the position of an ATOM residue is
+    an alternative of it (MET/MSE at one position): the two become one
+    DisorderedResidue (#178).
+    """
+    atom_numbers = [res.id[1] for res in chain if res.id[0] == " "]
+    first, last = min(atom_numbers), max(atom_numbers)
+    polymer, others = [], []
+    at_position = {}
+    for res in chain:
+        hetflag, resseq, icode = res.get_id()
+        is_polymer = hetflag == " " or (
+            res.resname in extended_lookup and first <= resseq <= last
+        )
+        if not is_polymer:
             others.append(res)
-    polymer.sort(key=lambda res: (res.id[1], res.id[2]))
+            continue
+        same = at_position.get((resseq, icode))
+        if same is None:
+            at_position[(resseq, icode)] = res
+            polymer.append(res)
+            continue
+        if same.is_disordered() != 2:
+            disordered = DisorderedResidue(same.id)
+            disordered.disordered_add(same)
+            polymer[polymer.index(same)] = disordered
+            at_position[(resseq, icode)] = disordered
+            same = disordered
+        same.disordered_add(res)
+        StructureBuilder._share_blank_atoms(same)
     return polymer, others
 
 
@@ -166,7 +189,7 @@ def find_chain_type(chain):
     # HETATM residues of a chain with ATOM residues are its modified residues,
     # or ligands, ions and waters given the polymer's chain ID, as most PDB
     # files do; those become chains of their own instead of being dropped (#178).
-    polymer, others = _split_polymer_hetatms(residues, het_residues, extended)
+    polymer, others = _split_polymer_hetatms(chain, extended)
     het, water = separate_solvent(others)
     return [
         (chain_type, chain.id, polymer),

@@ -8,6 +8,7 @@ import pytest
 
 from crimm.IO import PDBParser
 from crimm.IO.PDBString import get_pdb_str
+from crimm.StructEntities.Residue import DisorderedResidue
 
 
 def reparse(text, tmp_path):
@@ -174,6 +175,56 @@ def test_pdb_parser_keeps_hetatm_residues_of_a_polymer_chain():
         ("Solvent", ["HOH"]),
     ]
     assert len({c.id for c in structure[0]}) == 3
+
+
+def _parse_lines(lines):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return PDBParser(QUIET=True).get_structure(
+            io.StringIO("\n".join(lines) + "\nEND\n"), "test"
+        )
+
+
+def _ca(serial, record, resname, resseq, z, altloc=" ", icode=" "):
+    return (
+        f"{record:<6}{serial:>5}  CA {altloc}{resname} A{resseq:>4}{icode}   "
+        f"{0.0:8.3f}{0.0:8.3f}{z:8.3f}  1.00  0.00           C  "
+    )
+
+
+def test_polymer_keeps_the_order_of_the_file():
+    """From the Macroscope review of #260: residues with insertion codes (1NSA
+    numbers a segment 7A-95A after 4-308) keep the file's order."""
+    lines = [
+        _ca(1, "ATOM", "ALA", 10, 0.0),
+        _ca(2, "ATOM", "GLY", 11, 3.8),
+        _ca(3, "ATOM", "SER", 7, 7.6, icode="A"),
+        _ca(4, "HETATM", "MSE", 8, 11.4, icode="A"),
+    ]
+    chain = _parse_lines(lines)[0].child_list[0]
+    assert [(r.resname, r.id[1], r.id[2]) for r in chain] == [
+        ("ALA", 10, " "),
+        ("GLY", 11, " "),
+        ("SER", 7, "A"),
+        ("MSE", 8, "A"),
+    ]
+
+
+def test_modified_residue_alternative_of_an_atom_residue():
+    """From the Macroscope review of #260: MET altloc A and MSE altloc B at one
+    position are one DisorderedResidue, not two residues."""
+    lines = [
+        _ca(1, "ATOM", "ALA", 1, 0.0),
+        _ca(2, "ATOM", "MET", 2, 3.8, altloc="A"),
+        _ca(3, "HETATM", "MSE", 2, 3.9, altloc="B"),
+        _ca(4, "ATOM", "GLY", 3, 7.6),
+    ]
+    chain = _parse_lines(lines)[0].child_list[0]
+    assert len(chain) == 3
+    at_2 = chain.child_list[1]
+    assert isinstance(at_2, DisorderedResidue)
+    assert sorted(at_2.child_dict) == ["MET", "MSE"]
+    assert len(list(chain.get_atoms())) == 3
 
 
 def test_modified_residue_stays_in_its_polymer_chain():
