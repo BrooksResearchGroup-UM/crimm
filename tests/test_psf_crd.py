@@ -252,7 +252,7 @@ def test_load_psf_crd_restores_disulfide_bonds(written):
 def test_loading_infers_dna_patches(shared_prepared):
     """5TER and DEO5 on the first residue, DEOX, then 3PHO and DEOX on the last.
 
-    load_psf_crd cannot load 1BNA yet (#45 and the two xfail tests below), so this
+    load_psf_crd cannot load 1BNA yet (#161 and the xfail tests below), so this
     checks the patch inference of the loading step on the prepared model itself.
     """
     from crimm.IO.PSFReader import PSFAtom
