@@ -12,7 +12,7 @@ This is used by the MMCIFparser classes.
 import warnings
 
 from crimm.StructEntities.Atom import Atom, DisorderedAtom
-from crimm.StructEntities.Chain import Chain, Heterogens
+from crimm.StructEntities.Chain import Chain, Heterogens, PolymerChain
 from crimm.StructEntities.Model import Model
 from crimm.StructEntities.Residue import DisorderedResidue, Heterogen, Residue
 from crimm.StructEntities.Structure import Structure
@@ -163,6 +163,22 @@ class StructureBuilder:
         disordered_residue.disordered_add(new_residue)
         return disordered_residue
 
+    @staticmethod
+    def _same_position_in_polymer(residue, chain):
+        """The id of a residue of a polymer chain at the same sequence position
+        under another hetero flag: a modified residue and its unmodified form
+        (5L6U H_CME/CYS 244) are alternatives of one position, as two names
+        under one flag are (#215). Only polymer chains number every position
+        once; elsewhere a HETATM may share a number with an ATOM residue."""
+        if not isinstance(chain, PolymerChain):
+            return None
+        _, resseq, icode = residue.get_id()
+        candidates = [(" ", resseq, icode), chain.het_resseq_lookup.get(resseq)]
+        for other_id in candidates:
+            if other_id is not None and other_id[2] == icode and chain.has_id(other_id):
+                return other_id
+        return None
+
     def add_residue(self, residue, chain):
         """Add a residue to the current chain, and set it as the current residue
         to be built. A residue whose id is already in the chain under another
@@ -172,6 +188,8 @@ class StructureBuilder:
         if chain.has_id(res_id):
             duplicated_res_id = res_id
         else:
+            duplicated_res_id = self._same_position_in_polymer(residue, chain)
+        if duplicated_res_id is None:
             chain.add(residue)
             return residue
         # The residue id is duplicated
