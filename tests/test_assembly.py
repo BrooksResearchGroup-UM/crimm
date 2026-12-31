@@ -269,3 +269,20 @@ def test_two_operators_with_one_transform_make_one_copy():
     assert len(model.connect_atoms["disulf"]) == 6
     for a, b in model.connect_atoms["disulf"]:
         assert a.parent.parent is b.parent.parent
+
+
+def test_a_slightly_different_transform_is_another_copy():
+    """From the Macroscope review of #262: a 0.0004 rad rotation is not identity."""
+    angle = 0.0004
+    tiny = (
+        np.array(
+            [
+                [np.cos(angle), -np.sin(angle), 0],
+                [np.sin(angle), np.cos(angle), 0],
+                [0, 0, 1],
+            ]
+        ),
+        np.zeros(3),
+    )
+    model = parse("1crn", [(1, "(1,2)", "A")], {1: IDENTITY, 2: tiny})
+    assert [chain.id for chain in model] == ["A", "B"]

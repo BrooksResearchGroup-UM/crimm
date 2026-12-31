@@ -517,7 +517,9 @@ class MMCIFParser:
                 matrix, vector = self._compose_operators(op_ids)
                 # by the transform itself: two operator expressions can compose
                 # to the same transform
-                key = tuple(np.round(np.append(np.ravel(matrix), vector), 3))
+                # (mmCIF gives operators to 10 decimals; 1e-6 tells real
+                # rotations apart and absorbs rounding)
+                key = tuple(np.round(np.append(np.ravel(matrix), vector), 6))
                 placements.extend((chain, matrix, vector, key) for chain in chains)
         return placements
 
