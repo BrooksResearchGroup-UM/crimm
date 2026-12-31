@@ -218,3 +218,15 @@ def test_hetatm_alternative_resolves_to_one_residue(altloc):
     chain = organized.protein[0]
     assert len([r for r in chain if r.id[1] == 22]) == 1
     assert chain.undefined_res == []
+
+
+def test_resolving_leaves_another_residue_lookup_alone():
+    """From the Macroscope review of #261: resolving Pro22/Ser22 must not drop
+    the lookup entry of another residue numbered 22 (a heterogen, say)."""
+    chain = _parse("cif").models[0].child_list[0]
+    other = ("H_NAG", 22, " ")
+    chain.het_resseq_lookup[22] = other
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        resolve_altlocs(chain, "A")
+    assert chain.het_resseq_lookup.get(22) == other

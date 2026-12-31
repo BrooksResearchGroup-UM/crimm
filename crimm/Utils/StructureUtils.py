@@ -844,7 +844,8 @@ def _keep_residue_alternative(wrapper, label):
         chain.child_dict[keep.id] = keep
         lookup = getattr(chain, "het_resseq_lookup", None)
         if lookup is not None:
-            lookup.pop(wrapper.id[1], None)
+            if lookup.get(wrapper.id[1]) == wrapper.id:
+                lookup.pop(wrapper.id[1])
             if keep.id[0].startswith("H_") or keep.id[2] != " ":
                 lookup[keep.id[1]] = keep.id
         keep.set_parent(chain)
