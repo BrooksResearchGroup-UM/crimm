@@ -256,3 +256,16 @@ def test_assembly_copies_have_their_own_disulfides():
     pairs = model.connect_atoms["disulf"]
     assert {frozenset(map(id, pair)) for pair in pairs} == expected
     assert len(pairs) == len(expected)
+
+
+def test_two_operators_with_one_transform_make_one_copy():
+    """From the Macroscope review of #262: operators 2 and 3 are the same
+    transform; a second copy stacked on the first took its place in the chain
+    map, and the first copy lost its disulfides."""
+    model = parse(
+        "1crn", [(1, "(1,2,3)", "A")], {1: IDENTITY, 2: FOURFOLD, 3: FOURFOLD}
+    )
+    assert [chain.id for chain in model] == ["A", "B"]
+    assert len(model.connect_atoms["disulf"]) == 6
+    for a, b in model.connect_atoms["disulf"]:
+        assert a.parent.parent is b.parent.parent

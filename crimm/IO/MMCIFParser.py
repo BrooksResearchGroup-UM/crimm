@@ -530,7 +530,20 @@ class MMCIFParser:
         """
         if not self.symmetry_ops:
             return
-        placements = self._find_chain_placements(model)
+        placements = []
+        seen = set()
+        for placement in self._find_chain_placements(model):
+            chain, _matrix, _vector, key = placement
+            # two operators that compose to one transform would stack a second
+            # copy on the first, and lose the first from the chain map (#256)
+            if (chain.id, key) in seen:
+                warnings.warn(
+                    f"Chain {chain.id} is placed twice by the same transform in "
+                    "the assembly; the second copy is left out."
+                )
+                continue
+            seen.add((chain.id, key))
+            placements.append(placement)
         kept = {}
         for i, (chain, matrix, vector, _key) in enumerate(placements):
             if _is_identity(matrix, vector):
